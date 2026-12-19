@@ -1007,8 +1007,9 @@ export default class DownloadQueue {
   private async reconcileFinishStateWithFile(spec: Spec) {
     if (spec.finished) {
       // Once in a while we think the spec is finished but the file isn't
-      // on disk. This can happen when XCode installs a new build, and
-      // sometimes through TestFlight.
+      // on disk. A moved home directory used to cause this (see
+      // rebaseSpecPath), but files can still get flushed, e.g. in the
+      // simulator when XCode installs a new build.
       const exists = await RNFS.exists(spec.path);
 
       if (exists) {
@@ -1044,7 +1045,12 @@ export default class DownloadQueue {
 
     if (spec.path !== path) {
       spec.path = path;
-      await this.kvfs.write(this.keyFromId(spec.id), spec);
+      try {
+        await this.kvfs.write(this.keyFromId(spec.id), spec);
+      } catch {
+        // Saving is only an optimization, since we rebase on every init. A
+        // storage hiccup (e.g. a full disk) shouldn't make init() fail.
+      }
     }
   }
 

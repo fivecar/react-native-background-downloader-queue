@@ -967,6 +967,68 @@ describe("DownloadQueue", () => {
         );
       });
 
+      it("revives in-flight tasks with the new path", async () => {
+        const queue = new DownloadQueue();
+        const handlers: DownloadQueueHandlers = {
+          onBegin: jest.fn(),
+          onDone: jest.fn(),
+        };
+
+        task.state = "DOWNLOADING";
+        task.bytesTotal = 8675309;
+        task.done = jest.fn((handler: DoneHandler) => {
+          task._done = handler;
+          return task;
+        });
+        (getExistingDownloadTasks as jest.Mock).mockReturnValue([task]);
+        (readdir as jest.Mock).mockReturnValue(["foo.mp3"]);
+        await writeOldSpec({ finished: false });
+
+        await queue.init({ domain: "mydomain", handlers, urlToPath });
+
+        expect(createDownloadTask).not.toHaveBeenCalled();
+        expect(unlink).not.toHaveBeenCalled();
+        expect(handlers.onBegin).toHaveBeenCalledWith(
+          "http://foo.com/a.mp3",
+          8675309
+        );
+
+        // eslint-disable-next-line @typescript-eslint/no-non-null-assertion
+        await task._done!({
+          location: "whatever",
+          bytesDownloaded: 8675309,
+          bytesTotal: 8675309,
+        });
+        expect(handlers.onDone).toHaveBeenCalledWith(
+          "http://foo.com/a.mp3",
+          newPath
+        );
+        expect(await kvfs.read("/mydomain/foo")).toEqual(
+          expect.objectContaining({ path: newPath, finished: true })
+        );
+      });
+
+      it("still inits if saving the new path fails", async () => {
+        const queue = new DownloadQueue();
+
+        (exists as jest.Mock).mockImplementation(path => path === newPath);
+        (readdir as jest.Mock).mockReturnValue(["foo.mp3"]);
+        await writeOldSpec();
+
+        const writeSpy = jest
+          .spyOn(KVFS.prototype, "write")
+          .mockRejectedValueOnce(new Error("disk full"));
+
+        await expect(
+          queue.init({ domain: "mydomain", urlToPath })
+        ).resolves.not.toThrow();
+        expect(createDownloadTask).not.toHaveBeenCalled();
+        expect(await queue.getAvailableUrl("http://foo.com/a.mp3")).toBe(
+          newPath
+        );
+        writeSpy.mockRestore();
+      });
+
       it("deletes lazy-deleted files from the new directory", async () => {
         const queue = new DownloadQueue();
         const deleteTime = Date.now() + 1000;
