@@ -1027,9 +1027,8 @@ export default class DownloadQueue {
    * persist it if it changed.
    */
   private async rebaseSpecPath(spec: Spec) {
-    const filename = spec.path
-      ? spec.path.substring(spec.path.lastIndexOf("/") + 1)
-      : "";
+    // Spec.path is typed as a string, but guard against corrupt records.
+    const filename = spec.path ? filenameFromPath(spec.path) : "";
     const [basename, storedExtension] = splitFilenameFromExtension(filename);
     // Keep the stored extension when the filename is ours, even if urlToPath
     // would now give a different one. Otherwise fall back to the path we'd
@@ -1065,19 +1064,7 @@ export default class DownloadQueue {
   private extensionFromUri(uri: string) {
     const path = this.urlToPath?.(uri);
 
-    if (path) {
-      const filename = path.split("/").pop();
-
-      if (filename) {
-        const parts = filename.split(".");
-
-        if (parts.length > 1) {
-          // eslint-disable-next-line @typescript-eslint/no-non-null-assertion
-          return parts.pop()!;
-        }
-      }
-    }
-    return "";
+    return path ? splitFilenameFromExtension(filenameFromPath(path))[1] : "";
   }
 
   private async getDirFilenames() {
@@ -1112,6 +1099,10 @@ export default class DownloadQueue {
       throw new Error("DownloadQueue not initialized");
     }
   }
+}
+
+function filenameFromPath(path: string): string {
+  return path.substring(path.lastIndexOf("/") + 1);
 }
 
 function splitFilenameFromExtension(filename: string): [string, string] {

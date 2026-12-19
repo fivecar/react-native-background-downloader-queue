@@ -848,6 +848,19 @@ describe("DownloadQueue", () => {
       const oldPath = `${oldDocs}/DownloadQueue/mydomain/foo.mp3`;
       const newPath = `${RNFS.DocumentDirectoryPath}/DownloadQueue/mydomain/foo.mp3`;
 
+      afterEach(() => {
+        jest.restoreAllMocks();
+      });
+
+      function makeHandlers(): DownloadQueueHandlers {
+        return { onBegin: jest.fn(), onDone: jest.fn() };
+      }
+
+      function givenFileOnlyInNewHome() {
+        (exists as jest.Mock).mockImplementation(path => path === newPath);
+        (readdir as jest.Mock).mockReturnValue(["foo.mp3"]);
+      }
+
       async function writeOldSpec(extra: Record<string, unknown> = {}) {
         await kvfs.write("/mydomain/foo", {
           id: "foo",
@@ -861,14 +874,9 @@ describe("DownloadQueue", () => {
 
       it("doesn't re-download or delete finished files", async () => {
         const queue = new DownloadQueue();
-        const handlers: DownloadQueueHandlers = {
-          onBegin: jest.fn(),
-          onDone: jest.fn(),
-        };
+        const handlers = makeHandlers();
 
-        // The file only exists in the new home directory.
-        (exists as jest.Mock).mockImplementation(path => path === newPath);
-        (readdir as jest.Mock).mockReturnValue(["foo.mp3"]);
+        givenFileOnlyInNewHome();
         await writeOldSpec();
 
         await queue.init({ domain: "mydomain", handlers, urlToPath });
@@ -902,8 +910,7 @@ describe("DownloadQueue", () => {
       it("keeps the stored extension even if urlToPath isn't passed", async () => {
         const queue = new DownloadQueue();
 
-        (exists as jest.Mock).mockImplementation(path => path === newPath);
-        (readdir as jest.Mock).mockReturnValue(["foo.mp3"]);
+        givenFileOnlyInNewHome();
         await writeOldSpec();
 
         await queue.init({ domain: "mydomain" });
@@ -929,10 +936,7 @@ describe("DownloadQueue", () => {
 
       it("re-downloads when the file is really gone", async () => {
         const queue = new DownloadQueue();
-        const handlers: DownloadQueueHandlers = {
-          onBegin: jest.fn(),
-          onDone: jest.fn(),
-        };
+        const handlers = makeHandlers();
 
         (exists as jest.Mock).mockReturnValue(false);
         await writeOldSpec();
@@ -946,16 +950,12 @@ describe("DownloadQueue", () => {
 
       it("revives done tasks whose files moved", async () => {
         const queue = new DownloadQueue();
-        const handlers: DownloadQueueHandlers = {
-          onBegin: jest.fn(),
-          onDone: jest.fn(),
-        };
+        const handlers = makeHandlers();
 
         task.state = "DONE";
         task.bytesTotal = 8675309;
         (getExistingDownloadTasks as jest.Mock).mockReturnValue([task]);
-        (exists as jest.Mock).mockImplementation(path => path === newPath);
-        (readdir as jest.Mock).mockReturnValue(["foo.mp3"]);
+        givenFileOnlyInNewHome();
         await writeOldSpec({ finished: false });
 
         await queue.init({ domain: "mydomain", handlers, urlToPath });
@@ -969,10 +969,7 @@ describe("DownloadQueue", () => {
 
       it("revives in-flight tasks with the new path", async () => {
         const queue = new DownloadQueue();
-        const handlers: DownloadQueueHandlers = {
-          onBegin: jest.fn(),
-          onDone: jest.fn(),
-        };
+        const handlers = makeHandlers();
 
         task.state = "DOWNLOADING";
         task.bytesTotal = 8675309;
@@ -993,7 +990,7 @@ describe("DownloadQueue", () => {
           8675309
         );
 
-        // eslint-disable-next-line @typescript-eslint/no-non-null-assertion
+        // eslint-disable-next-line @typescript-eslint/no-non-null-assertion, @typescript-eslint/await-thenable
         await task._done!({
           location: "whatever",
           bytesDownloaded: 8675309,
@@ -1011,11 +1008,10 @@ describe("DownloadQueue", () => {
       it("still inits if saving the new path fails", async () => {
         const queue = new DownloadQueue();
 
-        (exists as jest.Mock).mockImplementation(path => path === newPath);
-        (readdir as jest.Mock).mockReturnValue(["foo.mp3"]);
+        givenFileOnlyInNewHome();
         await writeOldSpec();
 
-        const writeSpy = jest
+        jest
           .spyOn(KVFS.prototype, "write")
           .mockRejectedValueOnce(new Error("disk full"));
 
@@ -1026,15 +1022,13 @@ describe("DownloadQueue", () => {
         expect(await queue.getAvailableUrl("http://foo.com/a.mp3")).toBe(
           newPath
         );
-        writeSpy.mockRestore();
       });
 
       it("deletes lazy-deleted files from the new directory", async () => {
         const queue = new DownloadQueue();
         const deleteTime = Date.now() + 1000;
 
-        (exists as jest.Mock).mockImplementation(path => path === newPath);
-        (readdir as jest.Mock).mockReturnValue(["foo.mp3"]);
+        givenFileOnlyInNewHome();
         await writeOldSpec({ createTime: -deleteTime });
 
         await queue.init({ domain: "mydomain", urlToPath });
@@ -1048,8 +1042,7 @@ describe("DownloadQueue", () => {
       it("falls back to a fresh path when the stored one isn't ours", async () => {
         const queue = new DownloadQueue();
 
-        (exists as jest.Mock).mockImplementation(path => path === newPath);
-        (readdir as jest.Mock).mockReturnValue(["foo.mp3"]);
+        givenFileOnlyInNewHome();
         await kvfs.write("/mydomain/foo", {
           id: "foo",
           url: "http://foo.com/a.mp3",
@@ -1095,7 +1088,6 @@ describe("DownloadQueue", () => {
         await queue.init({ domain: "mydomain", urlToPath });
 
         expect(writeSpy).not.toHaveBeenCalled();
-        writeSpy.mockRestore();
       });
     });
 
