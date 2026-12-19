@@ -1,5 +1,6 @@
 import {
   BeginHandler,
+  completeHandler,
   createDownloadTask,
   DoneHandler,
   DownloadTask,
@@ -3124,19 +3125,89 @@ describe("DownloadQueue", () => {
       task._begin!({ expectedBytes: 300, headers: {} });
       // eslint-disable-next-line @typescript-eslint/no-non-null-assertion
       task._progress!({ bytesDownloaded: 500, bytesTotal: 1000 });
-      // eslint-disable-next-line @typescript-eslint/no-non-null-assertion
-      task._error!({ error: "foo", errorCode: 500 });
       // eslint-disable-next-line @typescript-eslint/no-non-null-assertion, @typescript-eslint/await-thenable
       await task._done!({
         location: "whatever",
         bytesDownloaded: 8675309,
         bytesTotal: 8675309,
       });
+      // A finished task is no longer tracked, so error on a fresh download.
+      await queue.addUrl("http://foo.com/b.mp3");
+      // eslint-disable-next-line @typescript-eslint/no-non-null-assertion
+      task._error!({ error: "foo", errorCode: 500 });
 
       expect(handlers.onBegin).toHaveBeenCalledTimes(1);
       expect(handlers.onProgress).toHaveBeenCalledTimes(1);
       expect(handlers.onError).toHaveBeenCalledTimes(1);
       expect(handlers.onDone).toHaveBeenCalledTimes(1);
+    });
+
+    it("should ignore callbacks from a task restarted under the same id", async () => {
+      const handlers: DownloadQueueHandlers = {
+        onBegin: jest.fn(),
+        onProgress: jest.fn(),
+        onDone: jest.fn(),
+        onError: jest.fn(),
+      };
+      const queue = new DownloadQueue();
+      const created = mockTaskPerDownload();
+
+      (exists as jest.Mock).mockReturnValue(true);
+      await queue.init({ domain: "mydomain", handlers });
+      await queue.addUrl("http://foo.com/a.mp3");
+      await queue.pauseAll();
+      await queue.resumeAll();
+      const [oldTask, newTask] = created;
+
+      expect(created).toHaveLength(2);
+      expect(newTask.id).toBe(oldTask.id);
+      // The handler a task was given for one of its callbacks.
+      const handlerOf = <T>(fn: unknown) =>
+        (fn as jest.Mock<TaskWithHandlers, [T]>).mock.calls[0][0];
+
+      handlerOf<BeginHandler>(oldTask.begin)({ expectedBytes: 1, headers: {} });
+      handlerOf<ProgressHandler>(oldTask.progress)({
+        bytesDownloaded: 1,
+        bytesTotal: 2,
+      });
+      // eslint-disable-next-line @typescript-eslint/await-thenable
+      await handlerOf<DoneHandler>(oldTask.done)({
+        location: "whatever",
+        bytesDownloaded: 2,
+        bytesTotal: 2,
+      });
+      handlerOf<ErrorHandler>(oldTask.error)({
+        error: "stopped",
+        errorCode: -999,
+      });
+
+      expect(handlers.onBegin).not.toHaveBeenCalled();
+      expect(handlers.onProgress).not.toHaveBeenCalled();
+      expect(handlers.onDone).not.toHaveBeenCalled();
+      expect(handlers.onError).not.toHaveBeenCalled();
+      // The stale done is still acknowledged to iOS.
+      expect(completeHandler).toHaveBeenCalledTimes(1);
+      expect(await queue.getQueueStatus()).toEqual([
+        expect.objectContaining({
+          url: "http://foo.com/a.mp3",
+          complete: false,
+        }),
+      ]);
+
+      // The new task is still tracked, so its own done finishes the url once.
+      // eslint-disable-next-line @typescript-eslint/await-thenable
+      await handlerOf<DoneHandler>(newTask.done)({
+        location: "whatever",
+        bytesDownloaded: 2,
+        bytesTotal: 2,
+      });
+      expect(handlers.onDone).toHaveBeenCalledTimes(1);
+      expect(await queue.getQueueStatus()).toEqual([
+        expect.objectContaining({
+          url: "http://foo.com/a.mp3",
+          complete: true,
+        }),
+      ]);
     });
 
     it("should ignore errors from tasks it no longer tracks", async () => {

@@ -776,7 +776,7 @@ export default class DownloadQueue {
       !spec.finished &&
       spec.createTime > 0 &&
       !this.erroredIds.has(spec.id) &&
-      !this.isTracked(spec.id)
+      !this.tasks.some(task => task.id === spec.id)
     );
   }
 
@@ -787,12 +787,14 @@ export default class DownloadQueue {
   }
 
   /**
-   * Whether we're tracking a task with this id. Callbacks from tasks we've
-   * since stopped or removed can still arrive on the JS bridge, and must be
-   * ignored.
+   * Whether this exact task object is one we're tracking. Callbacks from tasks
+   * we've since stopped or removed can still arrive on the JS bridge, and must
+   * be ignored. We compare objects rather than ids because a stopped spec is
+   * restarted under the same id, and its old task's callbacks mustn't act on
+   * the new task.
    */
-  private isTracked(id: string): boolean {
-    return this.tasks.some(task => task.id === id);
+  private isCurrentTask(task: DownloadTask): boolean {
+    return this.tasks.includes(task);
   }
 
   /**
@@ -825,10 +827,11 @@ export default class DownloadQueue {
   private addTask(url: string, task: DownloadTask) {
     task
       .begin(data => {
-        // The task may have been removed (e.g. via removeUrl) before a trailing
-        // begin callback already queued on the JS bridge fires. Like doDone, we
-        // no-op so we don't notify clients about a download that's gone.
-        if (!this.isTracked(task.id)) {
+        // The task may have been removed (e.g. via removeUrl) or stopped (e.g.
+        // by pauseAll, then restarted under the same id) before a trailing
+        // begin callback already queued on the JS bridge fires. Like doDone,
+        // we no-op so we don't notify clients about a download that's gone.
+        if (!this.isCurrentTask(task)) {
           return;
         }
         this.handlers?.onBegin?.(url, data.expectedBytes);
@@ -837,7 +840,7 @@ export default class DownloadQueue {
         // See note in begin() above: a trailing progress callback can fire
         // after the task has been removed, so we no-op to avoid re-notifying
         // clients.
-        if (!this.isTracked(task.id)) {
+        if (!this.isCurrentTask(task)) {
           return;
         }
         // bytesTotal can be -1 (unknown Content-Length) or 0, in which case we
@@ -851,7 +854,7 @@ export default class DownloadQueue {
       .error(error => {
         // See note in begin() above. A stale error mustn't mark a removed url
         // as errored, or a stopped one that's pending a restart.
-        if (!this.isTracked(task.id)) {
+        if (!this.isCurrentTask(task)) {
           return;
         }
         this.removeTask(task.id);
@@ -866,25 +869,36 @@ export default class DownloadQueue {
   private async doDone(url: string, task: DownloadTask) {
     const spec = this.specs.find(spec => spec.url === url);
 
-    if (!spec) {
-      // This in theory shouldn't ever happen -- basically the downloader
-      // telling us it's completed the download of a spec we've never heard
-      // about. But we're being extra careful here not to crash the client
-      // app if this ever happens.
+    // See note in addTask()'s begin(): a done from a task we've removed or
+    // stopped is stale. If we acted on it, removeTask() would drop the task
+    // that replaced it under the same id.
+    if (!spec || !this.isCurrentTask(task)) {
+      // A missing spec in theory shouldn't ever happen -- basically the
+      // downloader telling us it's completed the download of a spec we've
+      // never heard about. But we're being extra careful here not to crash the
+      // client app if this ever happens.
+      this.finishBackgroundEvent(task);
       return;
     }
 
     this.removeTask(task.id);
     spec.finished = true;
     await this.kvfs.write(this.keyFromId(spec.id), spec);
-
-    if (Platform.OS === "ios") {
-      void completeHandler(task.id);
-    }
+    this.finishBackgroundEvent(task);
 
     // Only notify the client once everything has completed successfully and
     // our internal state is consistent.
     this.handlers?.onDone?.(url, spec.path);
+  }
+
+  /**
+   * Tells iOS we've handled a background session event, so it can suspend the
+   * app again. We do this even for events we ignore, since they were handled.
+   */
+  private finishBackgroundEvent(task: DownloadTask) {
+    if (Platform.OS === "ios") {
+      void completeHandler(task.id);
+    }
   }
 
   /**
