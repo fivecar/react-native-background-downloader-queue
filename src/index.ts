@@ -57,7 +57,7 @@ enum Revival {
  */
 export interface DownloadQueueNetInfoState {
   /**
-   * NetInfo's isConnected. They insist on accepting the null.
+   * NetInfo's isConnected.
    *
    * @deprecated DownloadQueue no longer reads this. Being offline doesn't stop
    * downloads (the native downloader waits for connectivity by itself); only
@@ -114,10 +114,13 @@ export interface DownloadQueueHandlers {
   onWillRemove?: (url: string) => Promise<void>;
   onError?: (url: string, error: any) => void;
   /**
-   * Called when `activeNetworkTypes` makes the queue stop (`paused` true) or
-   * restart (`paused` false) its downloads, with the connection type that
-   * caused it. Not called while you've paused the queue yourself, since the
-   * gate doesn't act then.
+   * Called each time the `activeNetworkTypes` gate closes (`paused` true) or
+   * opens (`paused` false), with the connection type that caused it, so calls
+   * always alternate. While the queue is active, a close stops its downloads
+   * and an open restarts them. It's called even while you've paused the queue
+   * yourself (the gate then doesn't touch downloads), and may be called during
+   * init(), before init() resolves (the queue's methods throw until then). It
+   * must not throw.
    */
   onAutoPauseChange?: (paused: boolean, networkType: string) => void;
 }
@@ -1002,15 +1005,19 @@ export default class DownloadQueue {
     this.wouldAutoPause = shouldAutoPause;
 
     // We only ever pause/resume when the user hasn't themselves explicitly
-    // asked us to pause. If they have, we leave their wishes alone.
+    // asked us to pause. If they have, we leave their wishes alone. Both
+    // settle the queue's state synchronously, before their first await, so
+    // we notify before awaiting: that keeps notifications in the order the
+    // gate changed, even if another change arrives while tasks are stopping.
+    let settling: Promise<void> | undefined;
+
     if (!this.isPausedByUser) {
-      if (shouldAutoPause) {
-        await this.pauseAllInternal();
-      } else {
-        await this.resumeAllInternal();
-      }
-      this.handlers?.onAutoPauseChange?.(shouldAutoPause, state.type);
+      settling = shouldAutoPause
+        ? this.pauseAllInternal()
+        : this.resumeAllInternal();
     }
+    this.handlers?.onAutoPauseChange?.(shouldAutoPause, state.type);
+    await settling;
   }
 
   private async reviveTask(task: ExistingDownloadTask) {

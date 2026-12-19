@@ -2458,6 +2458,78 @@ describe("DownloadQueue", () => {
       expect(handlers.onAutoPauseChange).toHaveBeenCalledTimes(2);
     });
 
+    it("should notify gate changes in order while tasks are still stopping", async () => {
+      const queue = new DownloadQueue();
+      const handlers: DownloadQueueHandlers = { onAutoPauseChange: jest.fn() };
+      let finishStop!: () => void;
+
+      await queue.init({
+        domain: "mydomain",
+        handlers,
+        activeNetworkTypes: ["wifi"],
+        netInfoAddEventListener: addEventListener,
+        netInfoFetchState: fetch,
+      });
+      await queue.addUrl("http://foo.com/a.mp3");
+      (task.stop as jest.Mock).mockReturnValue(
+        new Promise<void>(resolve => (finishStop = resolve))
+      );
+
+      // The gate reopens while the first change is still awaiting the stop.
+      netInfoHandler(createTypeState("cellular"));
+      netInfoHandler(createTypeState("wifi"));
+      finishStop();
+      await flushPromises();
+
+      expect((handlers.onAutoPauseChange as jest.Mock).mock.calls).toEqual([
+        [true, "cellular"],
+        [false, "wifi"],
+      ]);
+      expect(createDownloadTask).toHaveBeenCalledTimes(2);
+    });
+
+    it("should start downloads when init()ed offline with all types allowed", async () => {
+      const queue = new DownloadQueue();
+      const handlers: DownloadQueueHandlers = { onAutoPauseChange: jest.fn() };
+
+      (fetch as jest.Mock).mockResolvedValueOnce(createNetState(false));
+      await queue.init({
+        domain: "mydomain",
+        handlers,
+        netInfoAddEventListener: addEventListener,
+        netInfoFetchState: fetch,
+      });
+      await queue.addUrl("http://foo.com/a.mp3");
+
+      expect(createDownloadTask).toHaveBeenCalledTimes(1);
+      expect(task.start).toHaveBeenCalledTimes(1);
+      expect(handlers.onAutoPauseChange).not.toHaveBeenCalled();
+    });
+
+    it.each([true, false])(
+      "should notify once during init() when the gate starts closed (startActive %s)",
+      async startActive => {
+        const queue = new DownloadQueue();
+        const handlers: DownloadQueueHandlers = {
+          onAutoPauseChange: jest.fn(),
+        };
+
+        (fetch as jest.Mock).mockResolvedValueOnce(createTypeState("cellular"));
+        await queue.init({
+          domain: "mydomain",
+          handlers,
+          activeNetworkTypes: ["wifi"],
+          netInfoAddEventListener: addEventListener,
+          netInfoFetchState: fetch,
+          startActive,
+        });
+
+        expect((handlers.onAutoPauseChange as jest.Mock).mock.calls).toEqual([
+          [true, "cellular"],
+        ]);
+      }
+    );
+
     it("should accept undefined activeNetworksTypes as []", async () => {
       const queue = new DownloadQueue();
       const state = createNetState(true);
@@ -2500,7 +2572,11 @@ describe("DownloadQueue", () => {
       await flushPromises();
       expect(task.stop).toHaveBeenCalledTimes(1);
       expect(createDownloadTask).toHaveBeenCalledTimes(1);
-      expect(handlers.onAutoPauseChange).not.toHaveBeenCalled();
+      // The gate still reports its changes, though it leaves downloads alone.
+      expect((handlers.onAutoPauseChange as jest.Mock).mock.calls).toEqual([
+        [true, "cellular"],
+        [false, "wifi"],
+      ]);
 
       await queue.resumeAll();
       expect(task.stop).toHaveBeenCalledTimes(1);
