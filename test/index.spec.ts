@@ -132,6 +132,11 @@ const kvfs = new KVFS(AsyncStorage, "DownloadQueue");
 // https://github.com/facebook/jest/issues/2157#issuecomment-1272503136
 async function advanceThroughNextTimersAndPromises() {
   jest.advanceTimersToNextTimer();
+  await flushPromises();
+}
+
+// Lets pending promise continuations run, e.g. work a sync listener kicked off.
+async function flushPromises() {
   // eslint-disable-next-line @typescript-eslint/no-unsafe-member-access
   await new Promise(jest.requireActual("timers").setImmediate);
 }
@@ -2383,27 +2388,147 @@ describe("DownloadQueue", () => {
       expect(task.pause).not.toHaveBeenCalled();
     });
 
-    it("should stop/restart based on network state when asked", async () => {
+    function createTypeState(type: string): NetInfoState {
+      return {
+        ...createNetState(type !== "none"),
+        type: type as NetInfoStateType,
+      } as NetInfoState;
+    }
+
+    it("should keep downloading through offline when all types are allowed", async () => {
       const queue = new DownloadQueue();
+      const handlers: DownloadQueueHandlers = { onAutoPauseChange: jest.fn() };
+
       await queue.init({
         domain: "mydomain",
+        handlers,
         netInfoAddEventListener: addEventListener,
         netInfoFetchState: fetch,
       });
       await queue.addUrl("http://foo.com/a.mp3");
       expect(createDownloadTask).toHaveBeenCalledTimes(1);
 
+      // The native downloader waits out lost connectivity, so offline neither
+      // stops the task nor restarts it when the connection comes back.
       netInfoHandler(createNetState(false));
-      expect(task.stop).toHaveBeenCalledTimes(1);
+      expect(task.stop).not.toHaveBeenCalled();
       expect(task.pause).not.toHaveBeenCalled();
-      expect(createDownloadTask).toHaveBeenCalledTimes(1);
 
       netInfoHandler(createNetState(true));
+      await flushPromises();
+      expect(task.stop).not.toHaveBeenCalled();
+      expect(createDownloadTask).toHaveBeenCalledTimes(1);
+      expect(task.start).toHaveBeenCalledTimes(1);
+      expect(handlers.onAutoPauseChange).not.toHaveBeenCalled();
+    });
+
+    it("should stop when offline with activeNetworkTypes, and restart once allowed", async () => {
+      const queue = new DownloadQueue();
+      const handlers: DownloadQueueHandlers = { onAutoPauseChange: jest.fn() };
+
+      await queue.init({
+        domain: "mydomain",
+        handlers,
+        activeNetworkTypes: ["wifi"],
+        netInfoAddEventListener: addEventListener,
+        netInfoFetchState: fetch,
+      });
+      await queue.addUrl("http://foo.com/a.mp3");
+      expect(createDownloadTask).toHaveBeenCalledTimes(1);
+
+      // Offline closes a restricted gate: the next connection might be
+      // cellular while the app is suspended and can't stop the task.
+      netInfoHandler(createTypeState("none"));
+      await flushPromises();
       expect(task.stop).toHaveBeenCalledTimes(1);
+      expect(handlers.onAutoPauseChange).toHaveBeenLastCalledWith(true, "none");
+
+      netInfoHandler(createTypeState("cellular"));
+      expect(task.stop).toHaveBeenCalledTimes(1);
+      expect(createDownloadTask).toHaveBeenCalledTimes(1);
+
+      netInfoHandler(createTypeState("wifi"));
+      await flushPromises();
       expect(createDownloadTask).toHaveBeenCalledTimes(2);
       expect(task.start).toHaveBeenCalledTimes(2);
-      expect(task.resume).not.toHaveBeenCalled();
+      expect(handlers.onAutoPauseChange).toHaveBeenLastCalledWith(
+        false,
+        "wifi"
+      );
+      expect(handlers.onAutoPauseChange).toHaveBeenCalledTimes(2);
     });
+
+    it("should notify gate changes in order while tasks are still stopping", async () => {
+      const queue = new DownloadQueue();
+      const handlers: DownloadQueueHandlers = { onAutoPauseChange: jest.fn() };
+      let finishStop!: () => void;
+
+      await queue.init({
+        domain: "mydomain",
+        handlers,
+        activeNetworkTypes: ["wifi"],
+        netInfoAddEventListener: addEventListener,
+        netInfoFetchState: fetch,
+      });
+      await queue.addUrl("http://foo.com/a.mp3");
+      (task.stop as jest.Mock).mockReturnValue(
+        new Promise<void>(resolve => (finishStop = resolve))
+      );
+
+      // The gate reopens while the first change is still awaiting the stop.
+      netInfoHandler(createTypeState("cellular"));
+      netInfoHandler(createTypeState("wifi"));
+      finishStop();
+      await flushPromises();
+
+      expect((handlers.onAutoPauseChange as jest.Mock).mock.calls).toEqual([
+        [true, "cellular"],
+        [false, "wifi"],
+      ]);
+      expect(createDownloadTask).toHaveBeenCalledTimes(2);
+    });
+
+    it("should start downloads when init()ed offline with all types allowed", async () => {
+      const queue = new DownloadQueue();
+      const handlers: DownloadQueueHandlers = { onAutoPauseChange: jest.fn() };
+
+      (fetch as jest.Mock).mockResolvedValueOnce(createNetState(false));
+      await queue.init({
+        domain: "mydomain",
+        handlers,
+        netInfoAddEventListener: addEventListener,
+        netInfoFetchState: fetch,
+      });
+      await queue.addUrl("http://foo.com/a.mp3");
+
+      expect(createDownloadTask).toHaveBeenCalledTimes(1);
+      expect(task.start).toHaveBeenCalledTimes(1);
+      expect(handlers.onAutoPauseChange).not.toHaveBeenCalled();
+    });
+
+    it.each([true, false])(
+      "should notify once during init() when the gate starts closed (startActive %s)",
+      async startActive => {
+        const queue = new DownloadQueue();
+        const handlers: DownloadQueueHandlers = {
+          onAutoPauseChange: jest.fn(),
+        };
+
+        (fetch as jest.Mock).mockResolvedValueOnce(createTypeState("cellular"));
+        await queue.init({
+          domain: "mydomain",
+          handlers,
+          activeNetworkTypes: ["wifi"],
+          netInfoAddEventListener: addEventListener,
+          netInfoFetchState: fetch,
+          startActive,
+        });
+
+        expect((handlers.onAutoPauseChange as jest.Mock).mock.calls).toEqual([
+          [true, "cellular"],
+        ]);
+      }
+    );
 
     it("should accept undefined activeNetworksTypes as []", async () => {
       const queue = new DownloadQueue();
@@ -2426,8 +2551,11 @@ describe("DownloadQueue", () => {
 
     it("should respect the user's pause when before/after network change", async () => {
       const queue = new DownloadQueue();
+      const handlers: DownloadQueueHandlers = { onAutoPauseChange: jest.fn() };
       await queue.init({
         domain: "mydomain",
+        handlers,
+        activeNetworkTypes: ["wifi"],
         netInfoAddEventListener: addEventListener,
         netInfoFetchState: fetch,
       });
@@ -2436,13 +2564,19 @@ describe("DownloadQueue", () => {
       await queue.pauseAll();
       expect(task.stop).toHaveBeenCalledTimes(1);
 
-      netInfoHandler(createNetState(false));
+      netInfoHandler(createTypeState("cellular"));
       expect(task.stop).toHaveBeenCalledTimes(1); // no change!
       expect(createDownloadTask).toHaveBeenCalledTimes(1);
 
-      netInfoHandler(createNetState(true));
+      netInfoHandler(createTypeState("wifi"));
+      await flushPromises();
       expect(task.stop).toHaveBeenCalledTimes(1);
       expect(createDownloadTask).toHaveBeenCalledTimes(1);
+      // The gate still reports its changes, though it leaves downloads alone.
+      expect((handlers.onAutoPauseChange as jest.Mock).mock.calls).toEqual([
+        [true, "cellular"],
+        [false, "wifi"],
+      ]);
 
       await queue.resumeAll();
       expect(task.stop).toHaveBeenCalledTimes(1);
@@ -2453,18 +2587,19 @@ describe("DownloadQueue", () => {
       const queue = new DownloadQueue();
       await queue.init({
         domain: "mydomain",
+        activeNetworkTypes: ["wifi"],
         netInfoAddEventListener: addEventListener,
         netInfoFetchState: fetch,
       });
       await queue.addUrl("http://foo.com/a.mp3");
 
-      netInfoHandler(createNetState(false));
+      netInfoHandler(createTypeState("cellular"));
       expect(task.stop).toHaveBeenCalledTimes(1);
 
       await queue.pauseAll();
       expect(task.stop).toHaveBeenCalledTimes(1); // already stopped
 
-      netInfoHandler(createNetState(true));
+      netInfoHandler(createTypeState("wifi"));
       expect(createDownloadTask).toHaveBeenCalledTimes(1);
 
       await queue.resumeAll();
@@ -2477,6 +2612,7 @@ describe("DownloadQueue", () => {
 
       await queue.init({
         domain: "mydomain",
+        activeNetworkTypes: ["wifi"],
         netInfoAddEventListener: addEventListener,
         netInfoFetchState: fetch,
         startActive: false,
@@ -2485,8 +2621,8 @@ describe("DownloadQueue", () => {
       await queue.addUrl("http://foo.com/a.mp3");
       expect(createDownloadTask).not.toHaveBeenCalled();
 
-      netInfoHandler(createNetState(false));
-      netInfoHandler(createNetState(true));
+      netInfoHandler(createTypeState("cellular"));
+      netInfoHandler(createTypeState("wifi"));
       expect(createDownloadTask).not.toHaveBeenCalled(); // no change!
 
       await queue.resumeAll();
@@ -2521,6 +2657,7 @@ describe("DownloadQueue", () => {
 
       await queue.init({
         domain: "mydomain",
+        activeNetworkTypes: ["wifi"],
         netInfoAddEventListener: addEventListener,
         netInfoFetchState: fetch,
       });
@@ -2528,9 +2665,9 @@ describe("DownloadQueue", () => {
 
       expect(addEventListener).toHaveBeenCalledTimes(1);
 
-      netInfoHandler(createNetState(false));
+      netInfoHandler(createTypeState("cellular"));
       expect(task.stop).toHaveBeenCalledTimes(1);
-      netInfoHandler(createNetState(false));
+      netInfoHandler(createTypeState("cellular"));
       expect(task.stop).toHaveBeenCalledTimes(1); // Should be unchanged
     });
 
