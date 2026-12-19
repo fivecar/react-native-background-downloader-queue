@@ -33,3 +33,17 @@ jobs:
         # One upload per run is enough; coverage doesn't vary by Node version.
         if: matrix.node-version == '24.x'
         uses: codecov/codecov-action@v7
+
+  # The one check that branch rules require, so changing the Node matrix
+  # doesn't mean editing the rules. always() makes it fail, not skip, when a
+  # build fails (a skipped required check counts as passing).
+  ci:
+    name: CI
+    needs: build
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require every build to pass
+        env:
+          BUILD_RESULT: ${{ needs.build.result }}
+        run: test "$BUILD_RESULT" = success
