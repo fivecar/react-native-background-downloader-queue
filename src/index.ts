@@ -115,9 +115,11 @@ export interface DownloadQueueHandlers {
   onError?: (url: string, error: any) => void;
   /**
    * Called each time the `activeNetworkTypes` gate closes (`paused` true) or
-   * opens (`paused` false), with the connection type that caused it, so calls
-   * always alternate. While the queue is active, a close stops its downloads
-   * and an open restarts them. It's called even while you've paused the queue
+   * opens (`paused` false), with the connection type that caused it. Each
+   * init() starts with the gate open, so within one init() calls alternate,
+   * starting with a close. terminate() doesn't report the gate reopening, so
+   * after a re-init() the first call may be another close. While the queue is
+   * active, a close stops its downloads and an open restarts them. It's called even while you've paused the queue
    * yourself (the gate then doesn't touch downloads), and may be called during
    * init(), before init() resolves (the queue's methods throw until then). It
    * must not throw.
