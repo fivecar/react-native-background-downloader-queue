@@ -679,18 +679,14 @@ export default class DownloadQueue {
   }
 
   private start(spec: Spec) {
-    const path = this.pathFromId(spec.id, this.extensionFromUri(spec.url));
-
-    // This can happen in cases where you install a new build over an old one.
-    // The old home directory is gone, and yet you have a bunch of specs that
-    // refer to the old directory. So we update those dynamically here.
-    if (spec.path !== path) {
-      spec.path = path;
-      // We're playing a little fast and loose here, not awaiting the write, to
-      // simplify expectations of callers who classically expected a synchronous
-      // function. In theory, failing this silently async is harmless.
-      void this.kvfs.write(this.keyFromId(spec.id), spec);
-    }
+    // Downloads always go to the path we'd assign today, which picks up any
+    // change in urlToPath's extension. We don't await saving the path, to keep
+    // start() synchronous for its callers; setSpecPath() never throws, and
+    // spec.path is updated before it returns its promise.
+    void this.setSpecPath(
+      spec,
+      this.pathFromId(spec.id, this.extensionFromUri(spec.url))
+    );
 
     const task = createDownloadTask({
       id: spec.id,
@@ -1034,23 +1030,31 @@ export default class DownloadQueue {
     const filename = spec.path
       ? spec.path.substring(spec.path.lastIndexOf("/") + 1)
       : "";
-    const [basename] = splitFilenameFromExtension(filename);
-    // Keep the stored filename (and thus its extension) when it's ours, even if
-    // urlToPath would now give a different extension. Otherwise fall back to
-    // the path we'd assign today.
-    const path =
-      basename === spec.id
-        ? `${this.getDomainedBasePath()}/${filename}`
-        : this.pathFromId(spec.id, this.extensionFromUri(spec.url));
+    const [basename, storedExtension] = splitFilenameFromExtension(filename);
+    // Keep the stored extension when the filename is ours, even if urlToPath
+    // would now give a different one. Otherwise fall back to the path we'd
+    // assign today.
+    const extension =
+      basename === spec.id ? storedExtension : this.extensionFromUri(spec.url);
 
-    if (spec.path !== path) {
-      spec.path = path;
-      try {
-        await this.kvfs.write(this.keyFromId(spec.id), spec);
-      } catch {
-        // Saving is only an optimization, since we rebase on every init. A
-        // storage hiccup (e.g. a full disk) shouldn't make init() fail.
-      }
+    await this.setSpecPath(spec, this.pathFromId(spec.id, extension));
+  }
+
+  /**
+   * Points a spec at a new path and saves it, if the path changed. Saving can
+   * fail (e.g. on a full disk) without harm: init() rebuilds every path anyway,
+   * so the next launch tries again. So we keep the new path in memory and never
+   * throw.
+   */
+  private async setSpecPath(spec: Spec, path: string) {
+    if (spec.path === path) {
+      return;
+    }
+    spec.path = path;
+    try {
+      await this.kvfs.write(this.keyFromId(spec.id), spec);
+    } catch {
+      // See above: retried on the next init().
     }
   }
 
