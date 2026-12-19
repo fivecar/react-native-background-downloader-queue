@@ -154,6 +154,31 @@ function createBasicTask(): TaskWithHandlers {
 
 let task = createBasicTask();
 
+// Makes createDownloadTask hand out a separate task per download, keyed by the
+// spec's id, the way the real downloader does. Returns the tasks created so far.
+function mockTaskPerDownload(): TaskWithHandlers[] {
+  const created: TaskWithHandlers[] = [];
+
+  (createDownloadTask as jest.Mock).mockImplementation(
+    (spec: { id: string }) => {
+      const newTask = Object.assign(createBasicTask(), {
+        id: spec.id,
+        state: "PENDING",
+      });
+
+      created.push(newTask);
+      return newTask;
+    }
+  );
+  return created;
+}
+
+const SPEC_FOO = {
+  id: "foo",
+  url: "http://foo.com/a.mp3",
+  path: `${RNFS.DocumentDirectoryPath}/DownloadQueue/mydomain/foo`,
+};
+
 async function expectPublicsToFail(queue: DownloadQueue) {
   await expect(queue.addUrl("whatevs")).rejects.toThrow();
   await expect(queue.removeUrl("whatevs")).rejects.toThrow();
@@ -525,6 +550,49 @@ describe("DownloadQueue", () => {
       expect(createDownloadTask).not.toHaveBeenCalled();
     });
 
+    it("stops revived downloading specs when the network forbids downloads, and restarts them once allowed", async () => {
+      const queue = new DownloadQueue();
+      const handlers: DownloadQueueHandlers = {
+        onBegin: jest.fn(),
+      };
+      const created = mockTaskPerDownload();
+
+      task.state = "DOWNLOADING";
+      (getExistingDownloadTasks as jest.Mock).mockReturnValue([task]);
+      (fetch as jest.Mock).mockResolvedValueOnce({
+        isConnected: true,
+        type: "cellular",
+      });
+
+      await kvfs.write("/mydomain/foo", {
+        ...SPEC_FOO,
+        createTime: Date.now() - 1000,
+      });
+      await queue.init({
+        domain: "mydomain",
+        handlers,
+        activeNetworkTypes: ["wifi"],
+        netInfoAddEventListener: addEventListener,
+        netInfoFetchState: fetch,
+      });
+
+      // It's stopped rather than paused, so it can't be left stalled without
+      // resume data. The spec stays pending.
+      expect(task.stop).toHaveBeenCalledTimes(1);
+      expect(task.pause).not.toHaveBeenCalled();
+      expect(handlers.onBegin).not.toHaveBeenCalled();
+      expect(created).toHaveLength(0);
+
+      netInfoHandler({
+        ...mock<NetInfoState>(),
+        isConnected: true,
+        type: "wifi" as NetInfoStateType.wifi,
+      } as NetInfoState);
+      expect(created).toHaveLength(1);
+      expect(created[0].id).toBe("foo");
+      expect(created[0].start).toHaveBeenCalledTimes(1);
+    });
+
     it("revives done specs from previous launches", async () => {
       const queue = new DownloadQueue();
       const handlers: DownloadQueueHandlers = {
@@ -585,6 +653,32 @@ describe("DownloadQueue", () => {
       expect(createDownloadTask).toHaveBeenCalledTimes(1);
     });
 
+    it("replaces done tasks with missing files instead of tracking both", async () => {
+      const queue = new DownloadQueue();
+      const created = mockTaskPerDownload();
+
+      task.state = "DONE";
+      (getExistingDownloadTasks as jest.Mock).mockReturnValue([task]);
+      (exists as jest.Mock).mockReturnValue(false);
+
+      await kvfs.write("/mydomain/foo", {
+        ...SPEC_FOO,
+        createTime: Date.now() - 1000,
+      });
+      await queue.init({ domain: "mydomain" });
+
+      expect(created).toHaveLength(1);
+      // The new task reuses the id, so the old one must be stopped first.
+      expect((task.stop as jest.Mock).mock.invocationCallOrder[0]).toBeLessThan(
+        (createDownloadTask as jest.Mock).mock.invocationCallOrder[0]
+      );
+
+      // Only the new task is tracked: pausing stops it, not the old one again.
+      await queue.pauseAll();
+      expect(task.stop).toHaveBeenCalledTimes(1);
+      expect(created[0].stop).toHaveBeenCalledTimes(1);
+    });
+
     it("restarts stopped specs from previous launches", async () => {
       const queue = new DownloadQueue();
       const handlers: DownloadQueueHandlers = {
@@ -607,6 +701,58 @@ describe("DownloadQueue", () => {
       expect(task.start).toHaveBeenCalledTimes(1);
       expect(task.resume).not.toHaveBeenCalled();
       expect(handlers.onDone).not.toHaveBeenCalled();
+      // The new task reuses the id, so the old one must be stopped first, or
+      // stopping it would cancel the new download instead.
+      expect(task.stop).toHaveBeenCalledTimes(1);
+      expect((task.stop as jest.Mock).mock.invocationCallOrder[0]).toBeLessThan(
+        (task.start as jest.Mock).mock.invocationCallOrder[0]
+      );
+    });
+
+    it("leaves stopped specs from previous launches pending when init'd inactive", async () => {
+      const queue = new DownloadQueue();
+      const created = mockTaskPerDownload();
+
+      task.state = "STOPPED";
+      (getExistingDownloadTasks as jest.Mock).mockReturnValue([task]);
+
+      await kvfs.write("/mydomain/foo", {
+        ...SPEC_FOO,
+        createTime: Date.now() - 1000,
+      });
+      await queue.init({ domain: "mydomain", startActive: false });
+
+      expect(task.stop).toHaveBeenCalledTimes(1);
+      expect(created).toHaveLength(0);
+
+      await queue.resumeAll();
+      expect(created).toHaveLength(1);
+      expect(created[0].start).toHaveBeenCalledTimes(1);
+    });
+
+    it("doesn't retry failed specs from previous launches until active", async () => {
+      const queue = new DownloadQueue();
+      const created = mockTaskPerDownload();
+
+      task.state = "FAILED";
+      (getExistingDownloadTasks as jest.Mock).mockReturnValue([task]);
+
+      await kvfs.write("/mydomain/foo", {
+        ...SPEC_FOO,
+        createTime: Date.now() - 1000,
+      });
+      await queue.init({ domain: "mydomain", startActive: false });
+      expect(jest.getTimerCount()).toBe(0);
+
+      // The retry timer, not resumeAll(), restarts errored specs.
+      await queue.resumeAll();
+      expect(jest.getTimerCount()).toBe(1);
+      expect(created).toHaveLength(0);
+
+      await advanceThroughNextTimersAndPromises();
+      expect(created).toHaveLength(1);
+
+      await queue.terminate(); // Don't leave timers floating after this test
     });
 
     it("should call onDone for already-finished specs with existing tasks", async () => {
@@ -1293,10 +1439,11 @@ describe("DownloadQueue", () => {
     it("should add a url while preserving its extension", async () => {
       const queue = new DownloadQueue();
 
-      (createDownloadTask as jest.Mock).mockImplementation((spec: { id: string }) =>
-        Object.assign(task, {
-          id: spec.id,
-        })
+      (createDownloadTask as jest.Mock).mockImplementation(
+        (spec: { id: string }) =>
+          Object.assign(task, {
+            id: spec.id,
+          })
       );
 
       await queue.init({ domain: "mydomain", urlToPath });
@@ -1313,10 +1460,11 @@ describe("DownloadQueue", () => {
     it("should add a url without an extension", async () => {
       const queue = new DownloadQueue();
 
-      (createDownloadTask as jest.Mock).mockImplementation((spec: { id: string }) =>
-        Object.assign(task, {
-          id: spec.id,
-        })
+      (createDownloadTask as jest.Mock).mockImplementation(
+        (spec: { id: string }) =>
+          Object.assign(task, {
+            id: spec.id,
+          })
       );
 
       await queue.init({ domain: "mydomain" });
@@ -1397,10 +1545,12 @@ describe("DownloadQueue", () => {
       const queue = new DownloadQueue();
       let assignedId = "tbd";
 
-      (createDownloadTask as jest.Mock).mockImplementation((spec: { id: string }) => {
-        assignedId = spec.id;
-        return task;
-      });
+      (createDownloadTask as jest.Mock).mockImplementation(
+        (spec: { id: string }) => {
+          assignedId = spec.id;
+          return task;
+        }
+      );
 
       await queue.init({ domain: "mydomain" });
       await queue.addUrl("http://foo.com/a.mp3");
@@ -1427,14 +1577,16 @@ describe("DownloadQueue", () => {
       expect(task.resume).toHaveBeenCalled();
     });
 
-    it("should pause revived url when relaunched inactive", async () => {
+    it("should keep a revived downloading url running when relaunched inactive", async () => {
       const queue = new DownloadQueue();
       let assignedId = "tbd";
 
-      (createDownloadTask as jest.Mock).mockImplementation((spec: { id: string }) => {
-        assignedId = spec.id;
-        return task;
-      });
+      (createDownloadTask as jest.Mock).mockImplementation(
+        (spec: { id: string }) => {
+          assignedId = spec.id;
+          return task;
+        }
+      );
 
       await queue.init({ domain: "mydomain" });
       await queue.addUrl("http://foo.com/a.mp3");
@@ -1448,16 +1600,18 @@ describe("DownloadQueue", () => {
         }),
       ]);
 
-      // Only a DOWNLOADING revived task needs to be explicitly paused when
-      // relaunched inactive; a PAUSED task is already paused.
+      // startActive === false only defers starting new downloads. One the OS
+      // is already running is left alone: pausing it may never resume.
       task.state = "DOWNLOADING";
 
       // Pretend app got launched again by using another queue
       const relaunchQueue = new DownloadQueue();
 
       await relaunchQueue.init({ domain: "mydomain", startActive: false });
-      expect(task.pause).toHaveBeenCalledTimes(1);
+      expect(task.pause).not.toHaveBeenCalled();
+      expect(task.stop).not.toHaveBeenCalled();
       expect(task.resume).not.toHaveBeenCalled();
+      expect(createDownloadTask).toHaveBeenCalledTimes(1);
     });
 
     it("shouldn't re-download revived spec if file already downloaded", async () => {
@@ -1490,7 +1644,11 @@ describe("DownloadQueue", () => {
       expect(createDownloadTask).toHaveBeenCalledTimes(2); // Because it hadn't finished
 
       // eslint-disable-next-line @typescript-eslint/no-non-null-assertion
-      doner!({ location: "whatever", bytesDownloaded: 8675309, bytesTotal: 8675309 });
+      doner!({
+        location: "whatever",
+        bytesDownloaded: 8675309,
+        bytesTotal: 8675309,
+      });
       await queue.removeUrl("http://foo.com/a.mp3", 0);
       await queue.addUrl("http://foo.com/a.mp3");
 
@@ -1503,10 +1661,12 @@ describe("DownloadQueue", () => {
       const queue = new DownloadQueue();
       let assignedId = "tbd";
 
-      (createDownloadTask as jest.Mock).mockImplementation((spec: { id: string }) => {
-        assignedId = spec.id;
-        return task;
-      });
+      (createDownloadTask as jest.Mock).mockImplementation(
+        (spec: { id: string }) => {
+          assignedId = spec.id;
+          return task;
+        }
+      );
       await queue.init({ domain: "mydomain" });
       await queue.addUrl("http://foo.com/a.mp3");
 
@@ -1536,13 +1696,15 @@ describe("DownloadQueue", () => {
       const queue = new DownloadQueue();
       let assignedId = "tbd";
 
-      (createDownloadTask as jest.Mock).mockImplementation((spec: { id: string }) => {
-        assignedId = spec.id;
-        return {
-          ...task,
-          id: assignedId,
-        };
-      });
+      (createDownloadTask as jest.Mock).mockImplementation(
+        (spec: { id: string }) => {
+          assignedId = spec.id;
+          return {
+            ...task,
+            id: assignedId,
+          };
+        }
+      );
 
       await queue.init({ domain: "mydomain" });
       await queue.addUrl("http://foo.com/a.mp3");
@@ -1564,13 +1726,15 @@ describe("DownloadQueue", () => {
       const queue = new DownloadQueue();
       let assignedId = "tbd";
 
-      (createDownloadTask as jest.Mock).mockImplementation((spec: { id: string }) => {
-        assignedId = spec.id;
-        return {
-          ...task,
-          id: assignedId,
-        };
-      });
+      (createDownloadTask as jest.Mock).mockImplementation(
+        (spec: { id: string }) => {
+          assignedId = spec.id;
+          return {
+            ...task,
+            id: assignedId,
+          };
+        }
+      );
 
       await queue.init({ domain: "mydomain" });
       await queue.addUrl("http://foo.com/a.mp3");
@@ -1662,7 +1826,11 @@ describe("DownloadQueue", () => {
       );
 
       // eslint-disable-next-line @typescript-eslint/no-non-null-assertion
-      task._done!({ location: "whatever", bytesDownloaded: 8675309, bytesTotal: 8675309 });
+      task._done!({
+        location: "whatever",
+        bytesDownloaded: 8675309,
+        bytesTotal: 8675309,
+      });
       const resBoo = await queue.getStatus("http://boo.com/a.mp3");
       expect(resBoo).toEqual(
         expect.objectContaining({ url: "http://boo.com/a.mp3", complete: true })
@@ -2011,7 +2179,11 @@ describe("DownloadQueue", () => {
       expect(handlers.onBegin).toHaveBeenCalledTimes(1);
 
       // eslint-disable-next-line @typescript-eslint/no-non-null-assertion, @typescript-eslint/await-thenable
-      await task._done!({ location: "whatever", bytesDownloaded: 8675309, bytesTotal: 8675309 });
+      await task._done!({
+        location: "whatever",
+        bytesDownloaded: 8675309,
+        bytesTotal: 8675309,
+      });
       expect(handlers.onDone).toHaveBeenCalledTimes(1);
 
       await queue.removeUrl("http://foo.com/a.mp3", 0);
@@ -2025,142 +2197,152 @@ describe("DownloadQueue", () => {
   });
 
   describe("Pause / resume", () => {
-    it("should start paused if requested on background downloading task", async () => {
+    it("should leave added urls pending while inactive, and start them on resumeAll", async () => {
       const queue = new DownloadQueue();
-      let beginner: BeginHandler;
+      const created = mockTaskPerDownload();
+
+      await queue.init({ domain: "mydomain", startActive: false });
+      await queue.addUrl("http://foo.com/a.mp3");
+      await queue.addUrl("http://boo.com/a.mp3");
+
+      // Nothing is started (and then paused) while inactive.
+      expect(createDownloadTask).not.toHaveBeenCalled();
+
+      await queue.resumeAll();
+      expect(created).toHaveLength(2);
+      created.forEach(t => {
+        expect(t.start).toHaveBeenCalledTimes(1);
+        expect(t.pause).not.toHaveBeenCalled();
+      });
+    });
+
+    it("should keep a revived downloading task running while inactive", async () => {
+      const queue = new DownloadQueue();
+      const handlers: DownloadQueueHandlers = {
+        onBegin: jest.fn(),
+        onProgress: jest.fn(),
+      };
+      const created = mockTaskPerDownload();
 
       task.state = "DOWNLOADING";
       (getExistingDownloadTasks as jest.Mock).mockReturnValue([task]);
 
       await kvfs.write("/mydomain/foo", {
-        id: "foo",
-        url: "http://foo.com/a.mp3",
-        path: `${RNFS.DocumentDirectoryPath}/DownloadQueue/mydomain/foo`,
+        ...SPEC_FOO,
         createTime: Date.now() - 1000,
       });
-      await queue.init({ domain: "mydomain", startActive: false });
-      expect(task.resume).not.toHaveBeenCalled();
-      // The revived task is DOWNLOADING while the queue is inactive, so it
-      // gets explicitly paused once upon revival.
-      expect(task.pause).toHaveBeenCalledTimes(1);
-      expect(createDownloadTask).not.toHaveBeenCalled();
+      await queue.init({ domain: "mydomain", handlers, startActive: false });
+      expect(handlers.onBegin).toHaveBeenCalledTimes(1);
 
-      (createDownloadTask as jest.Mock).mockImplementation(
-        (spec: { id: string }): TaskWithHandlers => {
-          return Object.assign(task, {
-            id: spec.id,
-            begin: (handler: BeginHandler) => {
-              beginner = handler;
-              return task;
-            },
-          });
-        }
+      // Its callbacks still reach the client, and nothing pauses it.
+      const [[progresser]] = (
+        task.progress as jest.Mock<TaskWithHandlers, [ProgressHandler]>
+      ).mock.calls;
+
+      progresser({ bytesDownloaded: 100, bytesTotal: 1000 });
+      expect(handlers.onProgress).toHaveBeenCalledWith(
+        SPEC_FOO.url,
+        0.1,
+        100,
+        1000
       );
+      expect(task.pause).not.toHaveBeenCalled();
+      expect(task.stop).not.toHaveBeenCalled();
 
       await queue.addUrl("http://boo.com/a.mp3");
+      expect(created).toHaveLength(0);
 
-      // We now call the begin() handler because we inserted a workaround for
-      // https://github.com/kesha-antonov/react-native-background-downloader/issues/23
-      // eslint-disable-next-line @typescript-eslint/no-non-null-assertion
-      beginner!({ expectedBytes: 42, headers: {} });
-
-      expect(task.pause).toHaveBeenCalledTimes(2); // for the added download
+      // resumeAll() starts the pending url, but leaves the running task alone.
+      await queue.resumeAll();
+      expect(created).toHaveLength(1);
+      expect(createDownloadTask).toHaveBeenCalledWith(
+        expect.objectContaining({ url: "http://boo.com/a.mp3" })
+      );
+      expect(task.resume).not.toHaveBeenCalled();
+      expect(task.stop).not.toHaveBeenCalled();
     });
 
-    it("should start paused if requested on paused background task", async () => {
+    it("should resume a revived paused task on resumeAll", async () => {
       const queue = new DownloadQueue();
-      let beginner: BeginHandler;
+      const created = mockTaskPerDownload();
 
       task.state = "PAUSED";
       (getExistingDownloadTasks as jest.Mock).mockReturnValue([task]);
 
       await kvfs.write("/mydomain/foo", {
-        id: "foo",
-        url: "http://foo.com/a.mp3",
-        path: `${RNFS.DocumentDirectoryPath}/DownloadQueue/mydomain/foo`,
+        ...SPEC_FOO,
         createTime: Date.now() - 1000,
       });
       await queue.init({ domain: "mydomain", startActive: false });
       expect(task.resume).not.toHaveBeenCalled();
-      // A revived PAUSED task is already paused, so revival shouldn't pause
-      // it again.
-      expect(task.pause).not.toHaveBeenCalled();
-      expect(createDownloadTask).not.toHaveBeenCalled();
-
-      (createDownloadTask as jest.Mock).mockImplementation(
-        (spec: { id: string }): TaskWithHandlers => {
-          return Object.assign(task, {
-            id: spec.id,
-            begin: (handler: BeginHandler) => {
-              beginner = handler;
-              return task;
-            },
-          });
-        }
-      );
-
-      await queue.addUrl("http://boo.com/a.mp3");
-
-      // We now call the begin() handler because we inserted a workaround for
-      // https://github.com/kesha-antonov/react-native-background-downloader/issues/23
-      // eslint-disable-next-line @typescript-eslint/no-non-null-assertion
-      beginner!({ expectedBytes: 42, headers: {} });
-
-      expect(task.pause).toHaveBeenCalledTimes(1); // for the added download
-    });
-
-    it("should pause on a progress callback when inactive and no begin() fired", async () => {
-      const queue = new DownloadQueue();
-      let progresser: ProgressHandler;
-
-      (createDownloadTask as jest.Mock).mockImplementation(
-        (spec: { id: string }): TaskWithHandlers => {
-          return Object.assign(task, {
-            id: spec.id,
-            progress: (handler: ProgressHandler) => {
-              progresser = handler;
-              return task;
-            },
-          });
-        }
-      );
-
-      await queue.init({ domain: "mydomain", startActive: false });
-      await queue.addUrl("http://foo.com/a.mp3");
-
       expect(task.pause).not.toHaveBeenCalled();
 
-      // Simulate a progress callback arriving without a preceding begin(),
-      // which can happen when resuming a background task upon launch.
-      // eslint-disable-next-line @typescript-eslint/no-non-null-assertion
-      progresser!({ bytesDownloaded: 100, bytesTotal: 1000 });
-
-      expect(task.pause).toHaveBeenCalledTimes(1);
+      await queue.resumeAll();
+      // It's a real suspended task, so it's resumed rather than restarted.
+      expect(task.resume).toHaveBeenCalledTimes(1);
+      expect(created).toHaveLength(0);
     });
 
-    it("should pause/resume everything when asked", async () => {
+    it("should stop/restart everything when asked", async () => {
       const queue = new DownloadQueue();
+      const created = mockTaskPerDownload();
 
       await queue.init({ domain: "mydomain" });
       await queue.addUrl("http://foo.com/a.mp3");
       await queue.addUrl("http://boo.com/a.mp3");
       await queue.addUrl("http://moo.com/a.mp3");
+      expect(created).toHaveLength(3);
 
-      expect(createDownloadTask).toHaveBeenCalledTimes(3);
-      expect(task.resume).not.toHaveBeenCalled();
-      expect(task.pause).not.toHaveBeenCalled();
-
+      // Stopped, not paused: a pause without resume data never resumes.
       await queue.pauseAll();
-
-      expect(createDownloadTask).toHaveBeenCalledTimes(3); // no change expected here
-      expect(task.pause).toHaveBeenCalledTimes(3);
-      expect(task.resume).not.toHaveBeenCalled();
+      created.forEach(t => {
+        expect(t.stop).toHaveBeenCalledTimes(1);
+        expect(t.pause).not.toHaveBeenCalled();
+      });
 
       await queue.resumeAll();
+      expect(created).toHaveLength(6);
+      expect(new Set(created.slice(3).map(t => t.id))).toEqual(
+        new Set(created.slice(0, 3).map(t => t.id))
+      );
+      created.forEach(t => expect(t.resume).not.toHaveBeenCalled());
+    });
 
-      expect(createDownloadTask).toHaveBeenCalledTimes(3); // no change expected here
-      expect(task.pause).toHaveBeenCalledTimes(3); // no change here either
-      expect(task.resume).toHaveBeenCalledTimes(3);
+    it("should be idempotent when resuming twice", async () => {
+      const queue = new DownloadQueue();
+      const created = mockTaskPerDownload();
+
+      await queue.init({ domain: "mydomain", startActive: false });
+      await queue.addUrl("http://foo.com/a.mp3");
+
+      await queue.resumeAll();
+      created[0].state = "DOWNLOADING";
+      await queue.resumeAll();
+
+      expect(created).toHaveLength(1);
+      expect(created[0].start).toHaveBeenCalledTimes(1);
+      expect(created[0].resume).not.toHaveBeenCalled();
+    });
+
+    it("should not start urls removed while pending", async () => {
+      const queue = new DownloadQueue();
+      const created = mockTaskPerDownload();
+
+      await queue.init({ domain: "mydomain", startActive: false });
+      await queue.addUrl("http://foo.com/a.mp3");
+      await queue.addUrl("http://boo.com/a.mp3");
+      await queue.addUrl("http://moo.com/a.mp3");
+      await queue.removeUrl("http://foo.com/a.mp3");
+      await queue.removeUrl("http://boo.com/a.mp3", Date.now() + 60000);
+
+      await queue.resumeAll();
+      expect(created).toHaveLength(1);
+
+      expect(createDownloadTask).toHaveBeenCalledWith(
+        expect.objectContaining({ url: "http://moo.com/a.mp3" })
+      );
+
+      await queue.terminate(); // Don't leave the lazy-delete timer floating
     });
   });
 
@@ -2183,6 +2365,13 @@ describe("DownloadQueue", () => {
           };
     }
 
+    beforeEach(() => {
+      // One url per test, so the shared task just takes on the spec's id.
+      (createDownloadTask as jest.Mock).mockImplementation(
+        (spec: { id: string }) => Object.assign(task, { id: spec.id })
+      );
+    });
+
     it("should ignore network state when unasked", async () => {
       const queue = new DownloadQueue();
 
@@ -2193,7 +2382,7 @@ describe("DownloadQueue", () => {
       expect(task.pause).not.toHaveBeenCalled();
     });
 
-    it("should pause/resume based on network state when asked", async () => {
+    it("should stop/restart based on network state when asked", async () => {
       const queue = new DownloadQueue();
       await queue.init({
         domain: "mydomain",
@@ -2201,15 +2390,18 @@ describe("DownloadQueue", () => {
         netInfoFetchState: fetch,
       });
       await queue.addUrl("http://foo.com/a.mp3");
-      expect(task.resume).not.toHaveBeenCalled();
+      expect(createDownloadTask).toHaveBeenCalledTimes(1);
 
       netInfoHandler(createNetState(false));
-      expect(task.resume).not.toHaveBeenCalled();
-      expect(task.pause).toHaveBeenCalledTimes(1);
+      expect(task.stop).toHaveBeenCalledTimes(1);
+      expect(task.pause).not.toHaveBeenCalled();
+      expect(createDownloadTask).toHaveBeenCalledTimes(1);
 
       netInfoHandler(createNetState(true));
-      expect(task.resume).toHaveBeenCalledTimes(1);
-      expect(task.pause).toHaveBeenCalledTimes(1);
+      expect(task.stop).toHaveBeenCalledTimes(1);
+      expect(createDownloadTask).toHaveBeenCalledTimes(2);
+      expect(task.start).toHaveBeenCalledTimes(2);
+      expect(task.resume).not.toHaveBeenCalled();
     });
 
     it("should accept undefined activeNetworksTypes as []", async () => {
@@ -2241,19 +2433,19 @@ describe("DownloadQueue", () => {
       await queue.addUrl("http://foo.com/a.mp3");
 
       await queue.pauseAll();
-      expect(task.pause).toHaveBeenCalledTimes(1);
+      expect(task.stop).toHaveBeenCalledTimes(1);
 
       netInfoHandler(createNetState(false));
-      expect(task.resume).not.toHaveBeenCalled();
-      expect(task.pause).toHaveBeenCalledTimes(1); // no change!
+      expect(task.stop).toHaveBeenCalledTimes(1); // no change!
+      expect(createDownloadTask).toHaveBeenCalledTimes(1);
 
       netInfoHandler(createNetState(true));
-      expect(task.resume).not.toHaveBeenCalled();
-      expect(task.pause).toHaveBeenCalledTimes(1);
+      expect(task.stop).toHaveBeenCalledTimes(1);
+      expect(createDownloadTask).toHaveBeenCalledTimes(1);
 
       await queue.resumeAll();
-      expect(task.resume).toHaveBeenCalledTimes(1);
-      expect(task.pause).toHaveBeenCalledTimes(1);
+      expect(task.stop).toHaveBeenCalledTimes(1);
+      expect(createDownloadTask).toHaveBeenCalledTimes(2);
     });
 
     it("should respect the user's pause when interlaced with network change", async () => {
@@ -2266,24 +2458,21 @@ describe("DownloadQueue", () => {
       await queue.addUrl("http://foo.com/a.mp3");
 
       netInfoHandler(createNetState(false));
-      expect(task.resume).not.toHaveBeenCalled();
-      expect(task.pause).toHaveBeenCalledTimes(1);
+      expect(task.stop).toHaveBeenCalledTimes(1);
 
       await queue.pauseAll();
-      expect(task.pause).toHaveBeenCalledTimes(2);
+      expect(task.stop).toHaveBeenCalledTimes(1); // already stopped
 
       netInfoHandler(createNetState(true));
-      expect(task.resume).not.toHaveBeenCalled();
-      expect(task.pause).toHaveBeenCalledTimes(2);
+      expect(createDownloadTask).toHaveBeenCalledTimes(1);
 
       await queue.resumeAll();
-      expect(task.resume).toHaveBeenCalledTimes(1);
-      expect(task.pause).toHaveBeenCalledTimes(2);
+      expect(createDownloadTask).toHaveBeenCalledTimes(2);
+      expect(task.stop).toHaveBeenCalledTimes(1);
     });
 
     it("should respect the user's !startActive during network change", async () => {
       const queue = new DownloadQueue();
-      let beginner: BeginHandler;
 
       await queue.init({
         domain: "mydomain",
@@ -2292,33 +2481,16 @@ describe("DownloadQueue", () => {
         startActive: false,
       });
 
-      (createDownloadTask as jest.Mock).mockImplementation(
-        (spec: { id: string }): TaskWithHandlers => {
-          return Object.assign(task, {
-            id: spec.id,
-            begin: (handler: BeginHandler) => {
-              beginner = handler;
-              return task;
-            },
-          });
-        }
-      );
-
       await queue.addUrl("http://foo.com/a.mp3");
-      // We now call the begin() handler because we inserted a workaround for
-      // https://github.com/kesha-antonov/react-native-background-downloader/issues/23
-      // eslint-disable-next-line @typescript-eslint/no-non-null-assertion
-      beginner!({ expectedBytes: 42, headers: {} });
-      expect(task.pause).toHaveBeenCalledTimes(1);
+      expect(createDownloadTask).not.toHaveBeenCalled();
 
       netInfoHandler(createNetState(false));
       netInfoHandler(createNetState(true));
-      expect(task.resume).not.toHaveBeenCalled();
-      expect(task.pause).toHaveBeenCalledTimes(1); // no change!
+      expect(createDownloadTask).not.toHaveBeenCalled(); // no change!
 
       await queue.resumeAll();
-      expect(task.resume).toHaveBeenCalledTimes(1);
-      expect(task.pause).toHaveBeenCalledTimes(1); // no change!
+      expect(createDownloadTask).toHaveBeenCalledTimes(1);
+      expect(task.pause).not.toHaveBeenCalled();
     });
 
     it("should unsubscribe when terminated", async () => {
@@ -2356,9 +2528,9 @@ describe("DownloadQueue", () => {
       expect(addEventListener).toHaveBeenCalledTimes(1);
 
       netInfoHandler(createNetState(false));
-      expect(task.pause).toHaveBeenCalledTimes(1);
+      expect(task.stop).toHaveBeenCalledTimes(1);
       netInfoHandler(createNetState(false));
-      expect(task.pause).toHaveBeenCalledTimes(1); // Should be unchanged
+      expect(task.stop).toHaveBeenCalledTimes(1); // Should be unchanged
     });
 
     it("should respect activeNetworkTypes", async () => {
@@ -2371,23 +2543,23 @@ describe("DownloadQueue", () => {
         netInfoFetchState: fetch,
       });
       await queue.addUrl("http://foo.com/a.mp3");
-      expect(task.pause).not.toHaveBeenCalled();
+      expect(task.stop).not.toHaveBeenCalled();
 
       const state = createNetState(true);
 
       state.type = "wifi" as NetInfoStateType.wifi;
       netInfoHandler(state);
-      expect(task.pause).not.toHaveBeenCalled();
+      expect(task.stop).not.toHaveBeenCalled();
 
       state.type = "cellular" as NetInfoStateType.cellular;
       netInfoHandler(state);
-      expect(task.pause).toHaveBeenCalledTimes(1);
-      expect(task.resume).not.toHaveBeenCalled();
+      expect(task.stop).toHaveBeenCalledTimes(1);
+      expect(createDownloadTask).toHaveBeenCalledTimes(1);
 
       state.type = "ethernet" as NetInfoStateType.ethernet;
       netInfoHandler(state);
-      expect(task.pause).toHaveBeenCalledTimes(1);
-      expect(task.resume).toHaveBeenCalledTimes(1);
+      expect(task.stop).toHaveBeenCalledTimes(1);
+      expect(createDownloadTask).toHaveBeenCalledTimes(2);
     });
 
     it("should not resume when activeNetworkTypes forbids it", async () => {
@@ -2404,21 +2576,19 @@ describe("DownloadQueue", () => {
 
       state.type = "cellular" as NetInfoStateType.cellular;
       netInfoHandler(state);
-      expect(task.pause).toHaveBeenCalledTimes(1);
-      expect(task.resume).not.toHaveBeenCalled();
+      expect(task.stop).toHaveBeenCalledTimes(1);
+      expect(createDownloadTask).toHaveBeenCalledTimes(1);
 
       await queue.pauseAll();
-      expect(task.pause).toHaveBeenCalledTimes(2);
-      expect(task.resume).not.toHaveBeenCalled();
+      expect(task.stop).toHaveBeenCalledTimes(1);
 
       await queue.resumeAll();
-      expect(task.pause).toHaveBeenCalledTimes(2);
-      expect(task.resume).not.toHaveBeenCalled();
+      expect(createDownloadTask).toHaveBeenCalledTimes(1);
 
       state.type = "ethernet" as NetInfoStateType.ethernet;
       netInfoHandler(state);
-      expect(task.pause).toHaveBeenCalledTimes(2);
-      expect(task.resume).toHaveBeenCalledTimes(1);
+      expect(task.stop).toHaveBeenCalledTimes(1);
+      expect(createDownloadTask).toHaveBeenCalledTimes(2);
     });
 
     it("should refuse to set active network types without netInfoFetchState", async () => {
@@ -2459,22 +2629,22 @@ describe("DownloadQueue", () => {
       });
 
       await queue.addUrl("http://foo.com/a.mp3");
-      expect(task.pause).not.toHaveBeenCalled();
+      expect(task.stop).not.toHaveBeenCalled();
 
       state.type = "cellular" as NetInfoStateType.cellular;
       netInfoHandler(state);
-      expect(task.pause).toHaveBeenCalledTimes(1);
+      expect(task.stop).toHaveBeenCalledTimes(1);
 
-      // It should resume now that active network types have changed
+      // It should restart now that active network types have changed
       (fetch as jest.Mock).mockResolvedValueOnce(state);
       await queue.setActiveNetworkTypes(["bebop", "cellular"]);
-      expect(task.pause).toHaveBeenCalledTimes(1);
-      expect(task.resume).toHaveBeenCalledTimes(1);
+      expect(task.stop).toHaveBeenCalledTimes(1);
+      expect(createDownloadTask).toHaveBeenCalledTimes(2);
 
       // It should have no effect now that we're back to wifi
       await queue.setActiveNetworkTypes(["ethernet", "wifi"]);
-      expect(task.pause).toHaveBeenCalledTimes(1);
-      expect(task.resume).toHaveBeenCalledTimes(1);
+      expect(task.stop).toHaveBeenCalledTimes(1);
+      expect(createDownloadTask).toHaveBeenCalledTimes(2);
     });
   });
 
@@ -2482,18 +2652,19 @@ describe("DownloadQueue", () => {
     it("should retry errored downloads", async () => {
       const queue = new DownloadQueue();
 
-      (createDownloadTask as jest.Mock).mockImplementation((spec: { id: string }) =>
-        Object.assign(task, {
-          id: spec.id,
-          done: jest.fn((handler: DoneHandler) => {
-            task._done = handler;
-            return task;
-          }),
-          error: (handler: ErrorHandler) => {
-            task._error = handler;
-            return task;
-          },
-        })
+      (createDownloadTask as jest.Mock).mockImplementation(
+        (spec: { id: string }) =>
+          Object.assign(task, {
+            id: spec.id,
+            done: jest.fn((handler: DoneHandler) => {
+              task._done = handler;
+              return task;
+            }),
+            error: (handler: ErrorHandler) => {
+              task._error = handler;
+              return task;
+            },
+          })
       );
       await queue.init({ domain: "mydomain" });
       await queue.addUrl("http://foo.com/a.mp3");
@@ -2513,7 +2684,11 @@ describe("DownloadQueue", () => {
       expect(createDownloadTask).toHaveBeenCalledTimes(2);
 
       // eslint-disable-next-line @typescript-eslint/no-non-null-assertion, @typescript-eslint/await-thenable
-      await task._done!({ location: "whatever", bytesDownloaded: 8675309, bytesTotal: 8675309 });
+      await task._done!({
+        location: "whatever",
+        bytesDownloaded: 8675309,
+        bytesTotal: 8675309,
+      });
       // The interval should be cleared on successful downloads
       expect(jest.getTimerCount()).toBe(0);
     });
@@ -2523,21 +2698,23 @@ describe("DownloadQueue", () => {
       const doneMap: { [id: string]: DoneHandler } = {};
       const errMap: { [id: string]: ErrorHandler } = {};
 
-      (createDownloadTask as jest.Mock).mockImplementation((spec: { id: string }) => {
-        // You need local copies to maintain different ids per object
-        const localTask = createBasicTask();
-        return Object.assign(localTask, {
-          id: spec.id,
-          done: jest.fn((handler: DoneHandler) => {
-            doneMap[spec.id] = handler;
-            return localTask;
-          }),
-          error: (handler: ErrorHandler) => {
-            errMap[spec.id] = handler;
-            return localTask;
-          },
-        });
-      });
+      (createDownloadTask as jest.Mock).mockImplementation(
+        (spec: { id: string }) => {
+          // You need local copies to maintain different ids per object
+          const localTask = createBasicTask();
+          return Object.assign(localTask, {
+            id: spec.id,
+            done: jest.fn((handler: DoneHandler) => {
+              doneMap[spec.id] = handler;
+              return localTask;
+            }),
+            error: (handler: ErrorHandler) => {
+              errMap[spec.id] = handler;
+              return localTask;
+            },
+          });
+        }
+      );
       await queue.init({ domain: "mydomain" });
       await queue.addUrl("http://foo.com/a.mp3");
       await queue.addUrl("http://moo.com/a.mp3");
@@ -2580,14 +2757,15 @@ describe("DownloadQueue", () => {
     it("should not be retrying while paused", async () => {
       const queue = new DownloadQueue();
 
-      (createDownloadTask as jest.Mock).mockImplementation((spec: { id: string }) =>
-        Object.assign(task, {
-          id: spec.id,
-          error: (handler: ErrorHandler) => {
-            task._error = handler;
-            return task;
-          },
-        })
+      (createDownloadTask as jest.Mock).mockImplementation(
+        (spec: { id: string }) =>
+          Object.assign(task, {
+            id: spec.id,
+            error: (handler: ErrorHandler) => {
+              task._error = handler;
+              return task;
+            },
+          })
       );
       await queue.init({ domain: "mydomain" });
       await queue.addUrl("http://foo.com/a.mp3");
@@ -2599,8 +2777,10 @@ describe("DownloadQueue", () => {
       await queue.pauseAll();
       expect(jest.getTimerCount()).toBe(0);
 
+      // The retry timer, not resumeAll(), owns restarting errored urls.
       await queue.resumeAll();
       expect(jest.getTimerCount()).toBe(1);
+      expect(createDownloadTask).toHaveBeenCalledTimes(1);
 
       await queue.terminate(); // Don't leave timers floating after this test
     });
@@ -2608,14 +2788,15 @@ describe("DownloadQueue", () => {
     it("should cancel retries when terminated", async () => {
       const queue = new DownloadQueue();
 
-      (createDownloadTask as jest.Mock).mockImplementation((spec: { id: string }) =>
-        Object.assign(task, {
-          id: spec.id,
-          error: (handler: ErrorHandler) => {
-            task._error = handler;
-            return task;
-          },
-        })
+      (createDownloadTask as jest.Mock).mockImplementation(
+        (spec: { id: string }) =>
+          Object.assign(task, {
+            id: spec.id,
+            error: (handler: ErrorHandler) => {
+              task._error = handler;
+              return task;
+            },
+          })
       );
       await queue.init({ domain: "mydomain" });
       await queue.addUrl("http://foo.com/a.mp3");
@@ -2656,7 +2837,11 @@ describe("DownloadQueue", () => {
 
       // Mark it finished... but RNFS will say the file's not there.
       // eslint-disable-next-line @typescript-eslint/no-non-null-assertion, @typescript-eslint/await-thenable
-      await task._done!({ location: "whatever", bytesDownloaded: 8675309, bytesTotal: 8675309 });
+      await task._done!({
+        location: "whatever",
+        bytesDownloaded: 8675309,
+        bytesTotal: 8675309,
+      });
 
       const url = await queue.getAvailableUrl("http://foo.com/a.mp3");
       expect(url).toBe("http://foo.com/a.mp3");
@@ -2680,7 +2865,11 @@ describe("DownloadQueue", () => {
       await queue.addUrl("http://foo.com/a.mp3");
 
       // eslint-disable-next-line @typescript-eslint/no-non-null-assertion, @typescript-eslint/await-thenable
-      await task._done!({ location: "whatever", bytesDownloaded: 8675309, bytesTotal: 8675309 });
+      await task._done!({
+        location: "whatever",
+        bytesDownloaded: 8675309,
+        bytesTotal: 8675309,
+      });
 
       const statuses = await queue.getQueueStatus();
       expect(statuses).toEqual(
@@ -2730,7 +2919,11 @@ describe("DownloadQueue", () => {
       expect(unfinishedUrl).toBe("http://foo.com/a.mp3");
 
       // eslint-disable-next-line @typescript-eslint/no-non-null-assertion, @typescript-eslint/await-thenable
-      await fooTask._done!({ location: "whatever", bytesDownloaded: 8675309, bytesTotal: 8675309 });
+      await fooTask._done!({
+        location: "whatever",
+        bytesDownloaded: 8675309,
+        bytesTotal: 8675309,
+      });
 
       const [fooU, booU] = await Promise.all([
         queue.getAvailableUrl("http://foo.com/a.mp3"),
@@ -2792,7 +2985,11 @@ describe("DownloadQueue", () => {
       (exists as jest.Mock).mockImplementation(path => path === fooPath);
 
       // eslint-disable-next-line @typescript-eslint/no-non-null-assertion, @typescript-eslint/await-thenable
-      await fooTask._done!({ location: "whatever", bytesDownloaded: 8675309, bytesTotal: 8675309 });
+      await fooTask._done!({
+        location: "whatever",
+        bytesDownloaded: 8675309,
+        bytesTotal: 8675309,
+      });
       await queue.removeUrl("http://foo.com/a.mp3", Date.now() + 50000);
 
       const [fooU, booU] = await Promise.all([
@@ -2861,7 +3058,11 @@ describe("DownloadQueue", () => {
       // eslint-disable-next-line @typescript-eslint/no-non-null-assertion
       task._progress!({ bytesDownloaded: 500, bytesTotal: 1000 });
       // eslint-disable-next-line @typescript-eslint/no-non-null-assertion, @typescript-eslint/await-thenable
-      await task._done!({ location: "whatever", bytesDownloaded: 8675309, bytesTotal: 8675309 });
+      await task._done!({
+        location: "whatever",
+        bytesDownloaded: 8675309,
+        bytesTotal: 8675309,
+      });
       // eslint-disable-next-line @typescript-eslint/no-non-null-assertion
       task._error!({ error: "foo", errorCode: 500 });
 
@@ -2929,7 +3130,11 @@ describe("DownloadQueue", () => {
       await queue.addUrl("http://foo.com/a.mp3");
 
       // eslint-disable-next-line @typescript-eslint/no-non-null-assertion, @typescript-eslint/await-thenable
-      await doner!({ location: "whatever", bytesDownloaded: 8675309, bytesTotal: 8675309 });
+      await doner!({
+        location: "whatever",
+        bytesDownloaded: 8675309,
+        bytesTotal: 8675309,
+      });
 
       expect(handlers.onDone).toHaveBeenCalledWith(
         "http://foo.com/a.mp3",
@@ -2959,7 +3164,11 @@ describe("DownloadQueue", () => {
       await queue.addUrl("http:invalid.url");
 
       // eslint-disable-next-line @typescript-eslint/no-non-null-assertion, @typescript-eslint/await-thenable
-      await task._done!({ location: "whatever", bytesDownloaded: 8675309, bytesTotal: 8675309 });
+      await task._done!({
+        location: "whatever",
+        bytesDownloaded: 8675309,
+        bytesTotal: 8675309,
+      });
 
       expect(handlers.onDone).toHaveBeenCalledWith(
         "http:invalid.url",
@@ -2991,7 +3200,11 @@ describe("DownloadQueue", () => {
       // careful not to crash or falsely say it's done.
       await expect(
         // eslint-disable-next-line @typescript-eslint/no-non-null-assertion
-        doner!({ location: "whatever", bytesDownloaded: 8675309, bytesTotal: 8675309 })
+        doner!({
+          location: "whatever",
+          bytesDownloaded: 8675309,
+          bytesTotal: 8675309,
+        })
       ).resolves.not.toThrow();
       expect(handlers.onDone).not.toHaveBeenCalled();
     });

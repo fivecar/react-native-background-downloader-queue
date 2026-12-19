@@ -39,6 +39,18 @@ interface Spec {
 const ERROR_RETRY_DELAY_MS = 60 * 1000;
 
 /**
+ * What reviveTask() does with a task the OS still had from a previous launch.
+ */
+enum Revival {
+  /** Track it as-is (it's running or resumable). */
+  Keep,
+  /** Stop it, then download the spec again (or leave it pending if inactive). */
+  Restart,
+  /** Stop it and don't download again (finished, or handed to error retry). */
+  Discard,
+}
+
+/**
  * Derived directly from NetInfoState, but we don't want to force you to use
  * that package if you don't want. So we take just the subset of fields we
  * actually use.
@@ -136,7 +148,10 @@ export interface DownloadQueueOptions {
   activeNetworkTypes?: string[];
   /**
    * Whether to start the queue in an active state where downloads will be
-   * started. If false, no downloads will begin until you call resumeAll().
+   * started. If false, the queue won't start any downloads until you call
+   * resumeAll(). Downloads the OS was already running in the background when
+   * your app launched keep running (unless `activeNetworkTypes` forbids the
+   * current connection).
    */
   startActive?: boolean;
   /**
@@ -198,8 +213,10 @@ export default class DownloadQueue {
    * manage different queues for different users (e.g. you can use userId
    * as the domain).
    * @param options.startActive (optional) Whether to start the queue in an
-   * active state where downloads will be started. If false, no downloads will
-   * begin until you call resumeAll().
+   * active state where downloads will be started. If false, the queue won't
+   * start any downloads until you call resumeAll(). Downloads the OS was
+   * already running in the background when your app launched keep running
+   * (unless `activeNetworkTypes` forbids the current connection).
    * @param options.netInfoAddEventListener (optional) If you'd like
    * DownloadQueue to pause downloads when the device is offline, pass this.
    * Usually easiest to literally pass `NetInfo.addEventListener`.
@@ -285,8 +302,9 @@ export default class DownloadQueue {
     // Evaluate the network gate before reviving tasks or starting downloads. If
     // the current connection isn't allowed (e.g. wifi-only while on cellular),
     // onNetInfoChanged() calls pauseAllInternal(), which flips this.active off.
-    // That way revivals don't resume PAUSED tasks and fresh starts get paused
-    // in begin() -- so nothing briefly downloads on a forbidden network.
+    // That way revivals stop running tasks instead of keeping them, and specs
+    // stay pending instead of starting -- so nothing downloads on a forbidden
+    // network.
     this.wouldAutoPause = false;
 
     if (
@@ -344,10 +362,10 @@ export default class DownloadQueue {
             // File doesn't exist, treat as not finished
             spec.finished = false;
             await this.kvfs.write(this.keyFromId(spec.id), spec);
-            this.start(spec);
+            this.startIfActive(spec);
           }
         } else {
-          this.start(spec);
+          this.startIfActive(spec);
         }
       })
     );
@@ -379,7 +397,7 @@ export default class DownloadQueue {
   /**
    * Terminates all pending downloads and stops all activity, including
    * processing lazy-deletes. You can re-init() if you'd like -- but in most
-   * cases where you plan to re-init, pause() might be what you really meant.
+   * cases where you plan to re-init, pauseAll() might be what you really meant.
    */
   async terminate(): Promise<void> {
     this.active = false;
@@ -420,7 +438,7 @@ export default class DownloadQueue {
           this.kvfs.write(this.keyFromId(curSpec.id), curSpec),
         ]);
         if (!curSpec.finished || !fileExists) {
-          this.start(curSpec);
+          this.startIfActive(curSpec);
         } else {
           // If we already have the file, and you're reviving it from deletion,
           // send "begin" and "done" notifications so that most clients can
@@ -448,7 +466,7 @@ export default class DownloadQueue {
     // spec).
     await this.kvfs.write(this.keyFromId(id), spec);
     this.specs.push(spec);
-    this.start(spec);
+    this.startIfActive(spec);
   }
 
   /**
@@ -595,6 +613,9 @@ export default class DownloadQueue {
   /**
    * Pauses all active downloads. Most used to implement wifi-only downloads,
    * by pausing when NetInfo reports a non-wifi connection.
+   *
+   * In-flight downloads are stopped, and restart from the beginning on
+   * resumeAll(). See pauseAllInternal() for why they aren't paused natively.
    */
   async pauseAll(): Promise<void> {
     this.verifyInitialized();
@@ -603,9 +624,22 @@ export default class DownloadQueue {
     await this.pauseAllInternal();
   }
 
+  /**
+   * Stops every task and leaves its spec pending, for resumeAllInternal() to
+   * start again. We deliberately don't use the downloader's pause(): on iOS it
+   * is cancelByProducingResumeData, which only yields resume data if the
+   * server sends an ETag or Last-Modified validator (many podcast CDNs, e.g.
+   * Megaphone, don't). Without resume data the task is silently cancelled and
+   * a later resume() is a no-op, so the download would never finish. Stopping
+   * and restarting costs the partial bytes, but always completes.
+   */
   private async pauseAllInternal(): Promise<void> {
     this.active = false;
-    await Promise.all(this.tasks.map(task => task.pause()));
+
+    const stoppingTasks = this.tasks;
+
+    this.tasks = [];
+    await Promise.all(stoppingTasks.map(task => task.stop()));
 
     if (this.errorTimer) {
       clearInterval(this.errorTimer);
@@ -614,8 +648,9 @@ export default class DownloadQueue {
   }
 
   /**
-   * Resumes all active downloads that were previously paused. If you init()
-   * with startActive === false, you'll want to call this at some point or else
+   * Resumes all downloads that were previously paused, and starts any urls
+   * added while paused. Calling it again while already active does nothing.
+   * If you init() with startActive === false, you'll want to call this at some point or else
    * downloads will never happen. Also, downloads will only proceed if the
    * network connection type passes the `activeNetworkTypes` filter (which by
    * default allows all connection types).
@@ -633,7 +668,17 @@ export default class DownloadQueue {
 
   private async resumeAllInternal(): Promise<void> {
     this.active = true;
-    await Promise.all(this.tasks.map(task => task.resume()));
+
+    // The only PAUSED tasks we hold are ones revived from a previous launch
+    // while inactive: real suspended tasks that the OS can resume. Tasks
+    // already DOWNLOADING (e.g. revived ones we let keep running) are left
+    // alone, so calling this twice is harmless.
+    const suspendedTasks = this.tasks.filter(task => task.state === "PAUSED");
+
+    this.specs
+      .filter(spec => this.isPending(spec))
+      .forEach(spec => this.start(spec));
+    await Promise.all(suspendedTasks.map(task => task.resume()));
 
     if (this.erroredIds.size > 0) {
       this.ensureErrorTimerOn();
@@ -699,14 +744,33 @@ export default class DownloadQueue {
 
     this.addTask(spec.url, task);
     task.start();
+  }
 
-    // Bug: https://github.com/kesha-antonov/react-native-background-downloader/issues/23
-    // This is the ideal place to pause, but the downloader has a bug that
-    // doesn't respect that. So we defer the pause() until begin() or progress()
-    //
-    // if (!this.active) {
-    //   task.pause();
-    // }
+  /**
+   * Starts the download if the queue is active. Otherwise the spec is left
+   * pending (see isPending()), and resumeAllInternal() starts it. We never
+   * start a download only to pause it: see pauseAllInternal() for why a
+   * paused download may never resume.
+   */
+  private startIfActive(spec: Spec) {
+    if (this.active) {
+      this.start(spec);
+    }
+  }
+
+  /**
+   * A pending spec is one that still needs downloading but has no task: either
+   * it hasn't started because the queue is inactive, or its task was stopped by
+   * pauseAllInternal(). Errored specs are excluded, since the retry timer owns
+   * restarting them.
+   */
+  private isPending(spec: Spec): boolean {
+    return (
+      !spec.finished &&
+      spec.createTime > 0 &&
+      !this.erroredIds.has(spec.id) &&
+      !this.tasks.some(task => task.id === spec.id)
+    );
   }
 
   /**
@@ -745,14 +809,6 @@ export default class DownloadQueue {
         if (!this.tasks.some(t => t.id === task.id)) {
           return;
         }
-        // Bug: https://github.com/kesha-antonov/react-native-background-downloader/issues/23
-        // Basically the downloader doesn't respect the pause() if we call it
-        // right after download(). So we end up having to pause only after the
-        // download sends us this begin() callback. When #23 is fixed, we can
-        // in theory move this into the end of start(), after download().
-        if (!this.active) {
-          void task.pause();
-        }
         this.handlers?.onBegin?.(url, data.expectedBytes);
       })
       .progress(({ bytesDownloaded, bytesTotal }) => {
@@ -760,12 +816,6 @@ export default class DownloadQueue {
         // the task has been removed, so we no-op to avoid re-notifying clients.
         if (!this.tasks.some(t => t.id === task.id)) {
           return;
-        }
-        // Bug: https://github.com/kesha-antonov/react-native-background-downloader/issues/23
-        // See note in begin() above. We can get progress callbacks even without
-        // begin() (e.g. in the case of resuming a background task upon launch).
-        if (!this.active) {
-          void task.pause();
         }
         // bytesTotal can be -1 (unknown Content-Length) or 0, in which case we
         // can't compute a meaningful fraction. Report 0 rather than a negative
@@ -809,8 +859,12 @@ export default class DownloadQueue {
     this.handlers?.onDone?.(url, spec.path);
   }
 
+  /**
+   * Retries only run while the queue is active. resumeAllInternal() turns the
+   * timer back on if errors accumulated while inactive.
+   */
   private ensureErrorTimerOn() {
-    if (!this.errorTimer) {
+    if (this.active && !this.errorTimer) {
       this.errorTimer = setInterval(() => {
         this.retryErroredTasks();
       }, ERROR_RETRY_DELAY_MS);
@@ -907,10 +961,17 @@ export default class DownloadQueue {
     // Don't revive finished tasks or ones that already have lazy deletes in
     // progress.
     if (spec && !spec.finished && spec.createTime > 0) {
-      let shouldAddTask = true;
+      let revival: Revival = Revival.Keep;
 
       switch (task.state) {
         case "DOWNLOADING":
+          if (this.wouldAutoPause) {
+            // The current network forbids downloads, so don't keep it running.
+            // A boot-time startActive === false alone doesn't restart it: that
+            // only defers starting new downloads.
+            revival = Revival.Restart;
+            break;
+          }
           // Since we're already downloading, make sure the client at least
           // gets a notification that it's started.
           this.handlers?.onBegin?.(spec.url, task.bytesTotal);
@@ -919,31 +980,20 @@ export default class DownloadQueue {
           this.handlers?.onBegin?.(spec.url, task.bytesTotal);
           break;
         case "DONE":
-          {
-            const exists = await RNFS.exists(spec.path);
-
-            if (exists) {
-              spec.finished = true;
-              await this.kvfs.write(this.keyFromId(spec.id), spec);
-              this.handlers?.onBegin?.(spec.url, task.bytesTotal);
-              this.handlers?.onDone?.(spec.url, spec.path);
-              shouldAddTask = false;
-            } else {
-              // If the spec thinks we're not done but the OS does, yet we
-              // can't find the file on disk, we'll leave shouldAddTask = true so
-              // that we begin the download again.
-              // Downloader docs say every task needs to be paused or stopped.
-              // So we stop here.
-              await task.stop();
-              // Since the file is missing from disk, yet the downloader thinks
-              // it's done, we restart the download.
-              this.start(spec);
-            }
+          if (await RNFS.exists(spec.path)) {
+            spec.finished = true;
+            await this.kvfs.write(this.keyFromId(spec.id), spec);
+            this.handlers?.onBegin?.(spec.url, task.bytesTotal);
+            this.handlers?.onDone?.(spec.url, spec.path);
+            revival = Revival.Discard;
+          } else {
+            // The OS thinks it's done, yet the file isn't on disk, so we
+            // download it again.
+            revival = Revival.Restart;
           }
           break;
         case "STOPPED":
-          this.start(spec);
-          shouldAddTask = false;
+          revival = Revival.Restart;
           break;
         case "FAILED":
         default:
@@ -953,22 +1003,27 @@ export default class DownloadQueue {
           );
           this.erroredIds.add(task.id);
           this.ensureErrorTimerOn();
-          shouldAddTask = false;
+          revival = Revival.Discard;
           break;
       }
 
-      if (shouldAddTask) {
+      if (revival === Revival.Keep) {
         this.addTask(spec.url, task);
-        if (!this.active && task.state === "DOWNLOADING") {
-          await task.pause();
-        } else if (this.active && task.state === "PAUSED") {
+        if (this.active && task.state === "PAUSED") {
           // A revived task can come back PAUSED (e.g. paused by the OS while
           // backgrounded). If the queue is active, resume it so it doesn't
           // stay paused forever -- nothing else in init will restart it.
           await task.resume();
         }
       } else {
+        // Downloader docs say every task needs to be paused or stopped. Stop
+        // before any restart: the new task reuses this id, so stopping
+        // afterwards would cancel the new download instead.
         await task.stop();
+        if (revival === Revival.Restart) {
+          // If inactive, the spec stays pending for resumeAllInternal().
+          this.startIfActive(spec);
+        }
       }
     } else {
       if (this.isTaskDownloading(task)) {

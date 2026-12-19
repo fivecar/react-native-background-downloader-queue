@@ -74,7 +74,7 @@ You can pass any of the following options, or nothing at all:
 |handlers|DownloadQueueHandlers|undefined|For any events you'd like to receive notifications about, you'll need to pass a handler here. More details in the next table.|
 |domain|string|"main"|By default, AsyncStorage keys and RNFS filenames are with DownloadQueue/main". If you want to use something other than "main", pass it here. This is commonly used to manage different queues for different users (e.g. you can use userId as the domain).|
 |urlToPath|(url:string) => string|undefined (i.e. files will be saved without extensions)|Callback used to get a pathname from a URL. By default, files are saved without any particular extension. But if you need the server extension to be preserved (e.g. you pass the file to a media player that uses the extension to determine its data format), pass a function here that returns a path given a URL (e.g. for `https://foo.com/baz/moo.mp3?q=song`, returns  `baz/moo.mp3`). The easiest way to implement this if you already have a React Native URL polyfill is: `(url) => new URL(url).pathname`. If you don't have a polyfill, you can use something like  https://www.npmjs.com/package/react-native-url-polyfill|
-|startActive|boolean|true|Whether to start the queue in an active state where downloads will be started. If false, no downloads will begin until you call resumeAll().|
+|startActive|boolean|true|Whether to start the queue in an active state where downloads will be started. If false, the queue won't start any downloads until you call resumeAll(). Downloads the OS was already running in the background when your app launched keep running (unless `activeNetworkTypes` forbids the current connection).|
 |netInfoAddEventListener|(listener: (state: {isConnected: boolean \| null, type: string}) => void) => ()=> void|undefined|If you'd like DownloadQueue to pause downloads when the device is offline, pass this. Usually easiest to literally pass `NetInfo.addEventListener`.|
 |netInfoFetchState|() => Promise&lt;DownloadQueueNetInfoState&gt;|undefined|Callback that gets the current network state. If you pass `netInfoAddEventListener`, you must pass this as well. The easiest thing is usually to pass `NetInfo.fetch`.|
 |activeNetworkTypes| string[] | [] |The NetInfoStateType values for which downloads will be allowed. Only works if you also pass `netInfoAddEventListener`.If `activeNetworkTypes` is undefined or [], downloads will happen on all connection types. A common practice is to pass ["wifi", "ethernet"] if you want to help users avoid cellular data charges. As of @react-native-community/netinfo@9.3.7, valid values are "unknown", "none", "wifi", "cellular", "bluetooth", "ethernet", "wimax", "vpn", "other", "mixed".|
@@ -92,7 +92,7 @@ Here are the optional notification handlers you can pass to be informed of downl
 ### `async terminate(): Promise<void>`
 
 Terminates all pending downloads and stops all activity, including
-processing lazy-deletes. You can re-init() if you'd like -- but in most cases where you plan to re-init, `pause()` might be what you really meant.
+processing lazy-deletes. You can re-init() if you'd like -- but in most cases where you plan to re-init, `pauseAll()` might be what you really meant.
 
 ### `async addUrl(url: string): Promise<void>`
 
@@ -122,11 +122,11 @@ Returns the status of all urls in the queue, excluding urls marked for lazy dele
 
 ### `async pauseAll(): Promise<void>`
 
-Pauses all active downloads. Note that if you just want to download on certain types of connections, you should instead use `activeNetworkTypes` in `init()`. For instance, to avoid cellular data charges, you might pass `activeNetworkTypes: ["wifi", "ethernet"]`.
+Pauses all active downloads. In-flight downloads are stopped and restart from the beginning on `resumeAll()`: many servers (e.g. podcast CDNs without `ETag`/`Last-Modified`) can't resume a partial download, and a native pause on them would silently never finish. Note that if you just want to download on certain types of connections, you should instead use `activeNetworkTypes` in `init()`. For instance, to avoid cellular data charges, you might pass `activeNetworkTypes: ["wifi", "ethernet"]`.
 
 ### `async resumeAll(): Promise<void>`
 
-Resumes all active downloads that were previously paused. If you `init()` with `startActive === false`, you'll want to call this at some point or else downloads will never happen. Also, downloads will only proceed if the network connection type passes the `activeNetworkTypes` filter (which by default allows all connection types).
+Resumes all downloads that were previously paused, and starts any urls added while paused. Calling it again while already active does nothing. If you `init()` with `startActive === false`, you'll want to call this at some point or else downloads will never happen. Also, downloads will only proceed if the network connection type passes the `activeNetworkTypes` filter (which by default allows all connection types).
 
 ### `async getAvailableUrl(url: string): Promise<string>`
 
