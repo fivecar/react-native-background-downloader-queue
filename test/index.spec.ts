@@ -298,12 +298,65 @@ describe("DownloadQueue", () => {
         path: `${RNFS.DocumentDirectoryPath}/DownloadQueue/mydomain/foo.mp3`,
         createTime: Date.now() - 1000,
       });
-      await queue.init({ domain: "mydomain" });
+      // urlToPath keeps the download at foo.mp3. Without it, the unfinished
+      // spec would download to "foo" and foo.mp3 would really be orphaned.
+      await queue.init({ domain: "mydomain", urlToPath });
       expect(unlink).toHaveBeenCalledWith(
         expect.stringMatching(
           `${RNFS.DocumentDirectoryPath}/DownloadQueue/mydomain/bar.mp3`
         )
       );
+      expect(unlink).toHaveBeenCalledTimes(1);
+    });
+
+    it("deletes files that share a spec's id but not its filename", async () => {
+      const queue = new DownloadQueue();
+      const dir = `${RNFS.DocumentDirectoryPath}/DownloadQueue/mydomain`;
+
+      (readdir as jest.Mock).mockReturnValue(["foo.mp3", "foo", "foo.dat"]);
+      await kvfs.write("/mydomain/foo", {
+        id: "foo",
+        url: "http://foo.com/a.mp3",
+        path: `${dir}/foo.mp3`,
+        createTime: Date.now() - 1000,
+        finished: true,
+      });
+      await queue.init({ domain: "mydomain", urlToPath });
+
+      expect(unlink).toHaveBeenCalledWith(`${dir}/foo`);
+      expect(unlink).toHaveBeenCalledWith(`${dir}/foo.dat`);
+      expect(unlink).toHaveBeenCalledTimes(2);
+    });
+
+    it("deletes a partial download left under an old extension", async () => {
+      const queue = new DownloadQueue();
+      const dir = `${RNFS.DocumentDirectoryPath}/DownloadQueue/mydomain`;
+
+      // urlToPath used to give ".dat" for this URL and now gives ".mp3", so
+      // start() downloads to foo.mp3 and nothing owns foo.dat anymore.
+      (readdir as jest.Mock).mockReturnValue(["foo.dat"]);
+      await kvfs.write("/mydomain/foo", {
+        id: "foo",
+        url: "http://foo.com/a.mp3",
+        path: `${dir}/foo.dat`,
+        createTime: Date.now() - 1000,
+      });
+      await queue.init({ domain: "mydomain", urlToPath });
+
+      expect(createDownloadTask).toHaveBeenCalledWith(
+        expect.objectContaining({ id: "foo", destination: `${dir}/foo.mp3` })
+      );
+      expect(unlink).toHaveBeenCalledWith(`${dir}/foo.dat`);
+      expect(unlink).toHaveBeenCalledTimes(1);
+    });
+
+    it("still inits when deleting an orphaned file fails", async () => {
+      const queue = new DownloadQueue();
+
+      (readdir as jest.Mock).mockReturnValue(["foo.mp3"]);
+      (unlink as jest.Mock).mockRejectedValueOnce(new Error("already gone"));
+
+      await expect(queue.init({ domain: "mydomain" })).resolves.not.toThrow();
       expect(unlink).toHaveBeenCalledTimes(1);
     });
 
@@ -1176,10 +1229,11 @@ describe("DownloadQueue", () => {
     it("should add a url while preserving its extension", async () => {
       const queue = new DownloadQueue();
 
-      (createDownloadTask as jest.Mock).mockImplementation((spec: { id: string }) =>
-        Object.assign(task, {
-          id: spec.id,
-        })
+      (createDownloadTask as jest.Mock).mockImplementation(
+        (spec: { id: string }) =>
+          Object.assign(task, {
+            id: spec.id,
+          })
       );
 
       await queue.init({ domain: "mydomain", urlToPath });
@@ -1196,10 +1250,11 @@ describe("DownloadQueue", () => {
     it("should add a url without an extension", async () => {
       const queue = new DownloadQueue();
 
-      (createDownloadTask as jest.Mock).mockImplementation((spec: { id: string }) =>
-        Object.assign(task, {
-          id: spec.id,
-        })
+      (createDownloadTask as jest.Mock).mockImplementation(
+        (spec: { id: string }) =>
+          Object.assign(task, {
+            id: spec.id,
+          })
       );
 
       await queue.init({ domain: "mydomain" });
@@ -1280,10 +1335,12 @@ describe("DownloadQueue", () => {
       const queue = new DownloadQueue();
       let assignedId = "tbd";
 
-      (createDownloadTask as jest.Mock).mockImplementation((spec: { id: string }) => {
-        assignedId = spec.id;
-        return task;
-      });
+      (createDownloadTask as jest.Mock).mockImplementation(
+        (spec: { id: string }) => {
+          assignedId = spec.id;
+          return task;
+        }
+      );
 
       await queue.init({ domain: "mydomain" });
       await queue.addUrl("http://foo.com/a.mp3");
@@ -1314,10 +1371,12 @@ describe("DownloadQueue", () => {
       const queue = new DownloadQueue();
       let assignedId = "tbd";
 
-      (createDownloadTask as jest.Mock).mockImplementation((spec: { id: string }) => {
-        assignedId = spec.id;
-        return task;
-      });
+      (createDownloadTask as jest.Mock).mockImplementation(
+        (spec: { id: string }) => {
+          assignedId = spec.id;
+          return task;
+        }
+      );
 
       await queue.init({ domain: "mydomain" });
       await queue.addUrl("http://foo.com/a.mp3");
@@ -1373,7 +1432,11 @@ describe("DownloadQueue", () => {
       expect(createDownloadTask).toHaveBeenCalledTimes(2); // Because it hadn't finished
 
       // eslint-disable-next-line @typescript-eslint/no-non-null-assertion
-      doner!({ location: "whatever", bytesDownloaded: 8675309, bytesTotal: 8675309 });
+      doner!({
+        location: "whatever",
+        bytesDownloaded: 8675309,
+        bytesTotal: 8675309,
+      });
       await queue.removeUrl("http://foo.com/a.mp3", 0);
       await queue.addUrl("http://foo.com/a.mp3");
 
@@ -1386,10 +1449,12 @@ describe("DownloadQueue", () => {
       const queue = new DownloadQueue();
       let assignedId = "tbd";
 
-      (createDownloadTask as jest.Mock).mockImplementation((spec: { id: string }) => {
-        assignedId = spec.id;
-        return task;
-      });
+      (createDownloadTask as jest.Mock).mockImplementation(
+        (spec: { id: string }) => {
+          assignedId = spec.id;
+          return task;
+        }
+      );
       await queue.init({ domain: "mydomain" });
       await queue.addUrl("http://foo.com/a.mp3");
 
@@ -1419,13 +1484,15 @@ describe("DownloadQueue", () => {
       const queue = new DownloadQueue();
       let assignedId = "tbd";
 
-      (createDownloadTask as jest.Mock).mockImplementation((spec: { id: string }) => {
-        assignedId = spec.id;
-        return {
-          ...task,
-          id: assignedId,
-        };
-      });
+      (createDownloadTask as jest.Mock).mockImplementation(
+        (spec: { id: string }) => {
+          assignedId = spec.id;
+          return {
+            ...task,
+            id: assignedId,
+          };
+        }
+      );
 
       await queue.init({ domain: "mydomain" });
       await queue.addUrl("http://foo.com/a.mp3");
@@ -1447,13 +1514,15 @@ describe("DownloadQueue", () => {
       const queue = new DownloadQueue();
       let assignedId = "tbd";
 
-      (createDownloadTask as jest.Mock).mockImplementation((spec: { id: string }) => {
-        assignedId = spec.id;
-        return {
-          ...task,
-          id: assignedId,
-        };
-      });
+      (createDownloadTask as jest.Mock).mockImplementation(
+        (spec: { id: string }) => {
+          assignedId = spec.id;
+          return {
+            ...task,
+            id: assignedId,
+          };
+        }
+      );
 
       await queue.init({ domain: "mydomain" });
       await queue.addUrl("http://foo.com/a.mp3");
@@ -1545,7 +1614,11 @@ describe("DownloadQueue", () => {
       );
 
       // eslint-disable-next-line @typescript-eslint/no-non-null-assertion
-      task._done!({ location: "whatever", bytesDownloaded: 8675309, bytesTotal: 8675309 });
+      task._done!({
+        location: "whatever",
+        bytesDownloaded: 8675309,
+        bytesTotal: 8675309,
+      });
       const resBoo = await queue.getStatus("http://boo.com/a.mp3");
       expect(resBoo).toEqual(
         expect.objectContaining({ url: "http://boo.com/a.mp3", complete: true })
@@ -1894,7 +1967,11 @@ describe("DownloadQueue", () => {
       expect(handlers.onBegin).toHaveBeenCalledTimes(1);
 
       // eslint-disable-next-line @typescript-eslint/no-non-null-assertion, @typescript-eslint/await-thenable
-      await task._done!({ location: "whatever", bytesDownloaded: 8675309, bytesTotal: 8675309 });
+      await task._done!({
+        location: "whatever",
+        bytesDownloaded: 8675309,
+        bytesTotal: 8675309,
+      });
       expect(handlers.onDone).toHaveBeenCalledTimes(1);
 
       await queue.removeUrl("http://foo.com/a.mp3", 0);
@@ -2365,18 +2442,19 @@ describe("DownloadQueue", () => {
     it("should retry errored downloads", async () => {
       const queue = new DownloadQueue();
 
-      (createDownloadTask as jest.Mock).mockImplementation((spec: { id: string }) =>
-        Object.assign(task, {
-          id: spec.id,
-          done: jest.fn((handler: DoneHandler) => {
-            task._done = handler;
-            return task;
-          }),
-          error: (handler: ErrorHandler) => {
-            task._error = handler;
-            return task;
-          },
-        })
+      (createDownloadTask as jest.Mock).mockImplementation(
+        (spec: { id: string }) =>
+          Object.assign(task, {
+            id: spec.id,
+            done: jest.fn((handler: DoneHandler) => {
+              task._done = handler;
+              return task;
+            }),
+            error: (handler: ErrorHandler) => {
+              task._error = handler;
+              return task;
+            },
+          })
       );
       await queue.init({ domain: "mydomain" });
       await queue.addUrl("http://foo.com/a.mp3");
@@ -2396,7 +2474,11 @@ describe("DownloadQueue", () => {
       expect(createDownloadTask).toHaveBeenCalledTimes(2);
 
       // eslint-disable-next-line @typescript-eslint/no-non-null-assertion, @typescript-eslint/await-thenable
-      await task._done!({ location: "whatever", bytesDownloaded: 8675309, bytesTotal: 8675309 });
+      await task._done!({
+        location: "whatever",
+        bytesDownloaded: 8675309,
+        bytesTotal: 8675309,
+      });
       // The interval should be cleared on successful downloads
       expect(jest.getTimerCount()).toBe(0);
     });
@@ -2406,21 +2488,23 @@ describe("DownloadQueue", () => {
       const doneMap: { [id: string]: DoneHandler } = {};
       const errMap: { [id: string]: ErrorHandler } = {};
 
-      (createDownloadTask as jest.Mock).mockImplementation((spec: { id: string }) => {
-        // You need local copies to maintain different ids per object
-        const localTask = createBasicTask();
-        return Object.assign(localTask, {
-          id: spec.id,
-          done: jest.fn((handler: DoneHandler) => {
-            doneMap[spec.id] = handler;
-            return localTask;
-          }),
-          error: (handler: ErrorHandler) => {
-            errMap[spec.id] = handler;
-            return localTask;
-          },
-        });
-      });
+      (createDownloadTask as jest.Mock).mockImplementation(
+        (spec: { id: string }) => {
+          // You need local copies to maintain different ids per object
+          const localTask = createBasicTask();
+          return Object.assign(localTask, {
+            id: spec.id,
+            done: jest.fn((handler: DoneHandler) => {
+              doneMap[spec.id] = handler;
+              return localTask;
+            }),
+            error: (handler: ErrorHandler) => {
+              errMap[spec.id] = handler;
+              return localTask;
+            },
+          });
+        }
+      );
       await queue.init({ domain: "mydomain" });
       await queue.addUrl("http://foo.com/a.mp3");
       await queue.addUrl("http://moo.com/a.mp3");
@@ -2463,14 +2547,15 @@ describe("DownloadQueue", () => {
     it("should not be retrying while paused", async () => {
       const queue = new DownloadQueue();
 
-      (createDownloadTask as jest.Mock).mockImplementation((spec: { id: string }) =>
-        Object.assign(task, {
-          id: spec.id,
-          error: (handler: ErrorHandler) => {
-            task._error = handler;
-            return task;
-          },
-        })
+      (createDownloadTask as jest.Mock).mockImplementation(
+        (spec: { id: string }) =>
+          Object.assign(task, {
+            id: spec.id,
+            error: (handler: ErrorHandler) => {
+              task._error = handler;
+              return task;
+            },
+          })
       );
       await queue.init({ domain: "mydomain" });
       await queue.addUrl("http://foo.com/a.mp3");
@@ -2491,14 +2576,15 @@ describe("DownloadQueue", () => {
     it("should cancel retries when terminated", async () => {
       const queue = new DownloadQueue();
 
-      (createDownloadTask as jest.Mock).mockImplementation((spec: { id: string }) =>
-        Object.assign(task, {
-          id: spec.id,
-          error: (handler: ErrorHandler) => {
-            task._error = handler;
-            return task;
-          },
-        })
+      (createDownloadTask as jest.Mock).mockImplementation(
+        (spec: { id: string }) =>
+          Object.assign(task, {
+            id: spec.id,
+            error: (handler: ErrorHandler) => {
+              task._error = handler;
+              return task;
+            },
+          })
       );
       await queue.init({ domain: "mydomain" });
       await queue.addUrl("http://foo.com/a.mp3");
@@ -2539,7 +2625,11 @@ describe("DownloadQueue", () => {
 
       // Mark it finished... but RNFS will say the file's not there.
       // eslint-disable-next-line @typescript-eslint/no-non-null-assertion, @typescript-eslint/await-thenable
-      await task._done!({ location: "whatever", bytesDownloaded: 8675309, bytesTotal: 8675309 });
+      await task._done!({
+        location: "whatever",
+        bytesDownloaded: 8675309,
+        bytesTotal: 8675309,
+      });
 
       const url = await queue.getAvailableUrl("http://foo.com/a.mp3");
       expect(url).toBe("http://foo.com/a.mp3");
@@ -2563,7 +2653,11 @@ describe("DownloadQueue", () => {
       await queue.addUrl("http://foo.com/a.mp3");
 
       // eslint-disable-next-line @typescript-eslint/no-non-null-assertion, @typescript-eslint/await-thenable
-      await task._done!({ location: "whatever", bytesDownloaded: 8675309, bytesTotal: 8675309 });
+      await task._done!({
+        location: "whatever",
+        bytesDownloaded: 8675309,
+        bytesTotal: 8675309,
+      });
 
       const statuses = await queue.getQueueStatus();
       expect(statuses).toEqual(
@@ -2613,7 +2707,11 @@ describe("DownloadQueue", () => {
       expect(unfinishedUrl).toBe("http://foo.com/a.mp3");
 
       // eslint-disable-next-line @typescript-eslint/no-non-null-assertion, @typescript-eslint/await-thenable
-      await fooTask._done!({ location: "whatever", bytesDownloaded: 8675309, bytesTotal: 8675309 });
+      await fooTask._done!({
+        location: "whatever",
+        bytesDownloaded: 8675309,
+        bytesTotal: 8675309,
+      });
 
       const [fooU, booU] = await Promise.all([
         queue.getAvailableUrl("http://foo.com/a.mp3"),
@@ -2675,7 +2773,11 @@ describe("DownloadQueue", () => {
       (exists as jest.Mock).mockImplementation(path => path === fooPath);
 
       // eslint-disable-next-line @typescript-eslint/no-non-null-assertion, @typescript-eslint/await-thenable
-      await fooTask._done!({ location: "whatever", bytesDownloaded: 8675309, bytesTotal: 8675309 });
+      await fooTask._done!({
+        location: "whatever",
+        bytesDownloaded: 8675309,
+        bytesTotal: 8675309,
+      });
       await queue.removeUrl("http://foo.com/a.mp3", Date.now() + 50000);
 
       const [fooU, booU] = await Promise.all([
@@ -2744,7 +2846,11 @@ describe("DownloadQueue", () => {
       // eslint-disable-next-line @typescript-eslint/no-non-null-assertion
       task._progress!({ bytesDownloaded: 500, bytesTotal: 1000 });
       // eslint-disable-next-line @typescript-eslint/no-non-null-assertion, @typescript-eslint/await-thenable
-      await task._done!({ location: "whatever", bytesDownloaded: 8675309, bytesTotal: 8675309 });
+      await task._done!({
+        location: "whatever",
+        bytesDownloaded: 8675309,
+        bytesTotal: 8675309,
+      });
       // eslint-disable-next-line @typescript-eslint/no-non-null-assertion
       task._error!({ error: "foo", errorCode: 500 });
 
@@ -2812,7 +2918,11 @@ describe("DownloadQueue", () => {
       await queue.addUrl("http://foo.com/a.mp3");
 
       // eslint-disable-next-line @typescript-eslint/no-non-null-assertion, @typescript-eslint/await-thenable
-      await doner!({ location: "whatever", bytesDownloaded: 8675309, bytesTotal: 8675309 });
+      await doner!({
+        location: "whatever",
+        bytesDownloaded: 8675309,
+        bytesTotal: 8675309,
+      });
 
       expect(handlers.onDone).toHaveBeenCalledWith(
         "http://foo.com/a.mp3",
@@ -2842,7 +2952,11 @@ describe("DownloadQueue", () => {
       await queue.addUrl("http:invalid.url");
 
       // eslint-disable-next-line @typescript-eslint/no-non-null-assertion, @typescript-eslint/await-thenable
-      await task._done!({ location: "whatever", bytesDownloaded: 8675309, bytesTotal: 8675309 });
+      await task._done!({
+        location: "whatever",
+        bytesDownloaded: 8675309,
+        bytesTotal: 8675309,
+      });
 
       expect(handlers.onDone).toHaveBeenCalledWith(
         "http:invalid.url",
@@ -2874,7 +2988,11 @@ describe("DownloadQueue", () => {
       // careful not to crash or falsely say it's done.
       await expect(
         // eslint-disable-next-line @typescript-eslint/no-non-null-assertion
-        doner!({ location: "whatever", bytesDownloaded: 8675309, bytesTotal: 8675309 })
+        doner!({
+          location: "whatever",
+          bytesDownloaded: 8675309,
+          bytesTotal: 8675309,
+        })
       ).resolves.not.toThrow();
       expect(handlers.onDone).not.toHaveBeenCalled();
     });

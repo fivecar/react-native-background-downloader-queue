@@ -345,22 +345,23 @@ export default class DownloadQueue {
       })
     );
 
-    // Delete any files that don't have a spec
-    const orphanedFiles = dirFilenames.map(splitFilenameFromExtension).filter(
-      // Remember that spec.id doesn't have an extension! So use basename.
-      ([basename]) => !this.specs.some(spec => spec.id === basename)
+    // Delete every file that no spec owns. By now each spec's path is final
+    // (rebased above, or moved to a new extension by start()), so match on the
+    // exact filename. Matching on id alone would keep stale files like a
+    // partial download left under an extension that urlToPath no longer gives.
+    const ownedFilenames = new Set(
+      this.specs.map(spec => filenameFromPath(spec.path))
     );
-    if (orphanedFiles.length) {
-      await Promise.all(
-        orphanedFiles.map(([basename, ext]) => {
-          try {
-            return RNFS.unlink(this.pathFromId(basename, ext));
-          } catch {
-            // Ignore errors
-          }
-        })
-      );
-    }
+    await Promise.all(
+      dirFilenames
+        .filter(filename => !ownedFilenames.has(filename))
+        .map(filename =>
+          RNFS.unlink(this.pathFromFilename(filename)).catch(() => {
+            // Best effort: the file may already be gone, and the next init()
+            // sweeps again anyway.
+          })
+        )
+    );
 
     this.scheduleDeletions(
       this.specs.filter(spec => -spec.createTime > now),
@@ -1081,10 +1082,13 @@ export default class DownloadQueue {
   }
 
   private pathFromId(id: string, extension: string) {
-    return (
-      `${this.getDomainedBasePath()}/${id}` +
-      (extension.length > 0 ? `.${extension}` : "")
+    return this.pathFromFilename(
+      extension.length > 0 ? `${id}.${extension}` : id
     );
+  }
+
+  private pathFromFilename(filename: string) {
+    return `${this.getDomainedBasePath()}/${filename}`;
   }
 
   private keyFromId(id: string) {
