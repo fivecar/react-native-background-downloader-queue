@@ -58,8 +58,13 @@ enum Revival {
 export interface DownloadQueueNetInfoState {
   /**
    * NetInfo's isConnected. They insist on accepting the null.
+   *
+   * @deprecated DownloadQueue no longer reads this. Being offline doesn't stop
+   * downloads (the native downloader waits for connectivity by itself); only
+   * `type` matters, for `activeNetworkTypes`. Kept so existing NetInfo-shaped
+   * states still type-check.
    */
-  isConnected: boolean | null;
+  isConnected?: boolean | null;
   /**
    * This should ideally be "unknown" | "none" | "wifi" | "cellular" |
    * "bluetooth" | "ethernet" | "wimax" | "vpn" | "other" | "mixed", to match
@@ -108,6 +113,13 @@ export interface DownloadQueueHandlers {
    */
   onWillRemove?: (url: string) => Promise<void>;
   onError?: (url: string, error: any) => void;
+  /**
+   * Called when `activeNetworkTypes` makes the queue stop (`paused` true) or
+   * restart (`paused` false) its downloads, with the connection type that
+   * caused it. Not called while you've paused the queue yourself, since the
+   * gate doesn't act then.
+   */
+  onAutoPauseChange?: (paused: boolean, networkType: string) => void;
 }
 
 /**
@@ -126,8 +138,10 @@ export interface DownloadQueueOptions {
    */
   handlers?: DownloadQueueHandlers;
   /**
-   * If you'd like DownloadQueue to pause downloads when the device is offline,
-   * pass this. Usually easiest to literally pass `NetInfo.addEventListener`.
+   * Pass this (with `netInfoFetchState`) to use `activeNetworkTypes`. Usually
+   * easiest to literally pass `NetInfo.addEventListener`. Going offline doesn't
+   * stop downloads by itself: the native downloader waits for connectivity and
+   * carries on.
    */
   netInfoAddEventListener?: DownloadQueueAddEventListener;
   /**
@@ -217,9 +231,10 @@ export default class DownloadQueue {
    * start any downloads until you call resumeAll(). Downloads the OS was
    * already running in the background when your app launched keep running
    * (unless `activeNetworkTypes` forbids the current connection).
-   * @param options.netInfoAddEventListener (optional) If you'd like
-   * DownloadQueue to pause downloads when the device is offline, pass this.
-   * Usually easiest to literally pass `NetInfo.addEventListener`.
+   * @param options.netInfoAddEventListener (optional) Pass this (with
+   * `netInfoFetchState`) to use `activeNetworkTypes`. Usually easiest to
+   * literally pass `NetInfo.addEventListener`. Going offline doesn't stop
+   * downloads by itself.
    * @param options.netInfoFetchState (optional )Callback that gets the current
    * network state. If you pass `netInfoAddEventListener`, you must pass this as
    * well. The easiest thing is usually to pass `NetInfo.fetch`.
@@ -970,10 +985,16 @@ export default class DownloadQueue {
   private async onNetInfoChanged(
     state: DownloadQueueNetInfoState
   ): Promise<void> {
+    // Only the connection type gates downloads. Being offline isn't a reason
+    // to stop: background URLSession (iOS) and DownloadManager (Android) wait
+    // out lost connectivity themselves, whereas stopping discards the partial
+    // download (see pauseAllInternal()). With activeNetworkTypes set, "none"
+    // and "unknown" still close the gate since they aren't allowed types:
+    // a task left running could otherwise reconnect over a forbidden network
+    // (e.g. cellular) while the app is suspended and can't stop it.
     const shouldAutoPause =
-      !state.isConnected ||
-      (this.activeNetworkTypes.length > 0 &&
-        !this.activeNetworkTypes.includes(state.type));
+      this.activeNetworkTypes.length > 0 &&
+      !this.activeNetworkTypes.includes(state.type);
 
     if (shouldAutoPause === this.wouldAutoPause) {
       return;
@@ -988,6 +1009,7 @@ export default class DownloadQueue {
       } else {
         await this.resumeAllInternal();
       }
+      this.handlers?.onAutoPauseChange?.(shouldAutoPause, state.type);
     }
   }
 
