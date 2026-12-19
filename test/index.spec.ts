@@ -551,6 +551,42 @@ describe("DownloadQueue", () => {
       expect(createDownloadTask).not.toHaveBeenCalled();
     });
 
+    it("keeps revived downloads running when connectivity is unknown at launch", async () => {
+      const queue = new DownloadQueue();
+      const handlers: DownloadQueueHandlers = {
+        onBegin: jest.fn(),
+      };
+      const created = mockTaskPerDownload();
+
+      task.state = "DOWNLOADING";
+      (getExistingDownloadTasks as jest.Mock).mockReturnValue([task]);
+      (fetch as jest.Mock).mockResolvedValueOnce({
+        isConnected: null,
+        type: "unknown",
+      });
+      await kvfs.write("/mydomain/foo", {
+        ...SPEC_FOO,
+        createTime: Date.now() - 1000,
+      });
+      await kvfs.write("/mydomain/boo", {
+        id: "boo",
+        url: "http://boo.com/a.mp3",
+        path: `${RNFS.DocumentDirectoryPath}/DownloadQueue/mydomain/boo`,
+        createTime: Date.now() - 1000,
+      });
+
+      await queue.init({
+        domain: "mydomain",
+        handlers,
+        netInfoAddEventListener: addEventListener,
+        netInfoFetchState: fetch,
+      });
+
+      expect(task.stop).not.toHaveBeenCalled();
+      expect(handlers.onBegin).toHaveBeenCalledTimes(1);
+      expect(created.map(t => t.id)).toEqual(["boo"]);
+    });
+
     it("stops revived downloading specs when the network forbids downloads, and restarts them once allowed", async () => {
       const queue = new DownloadQueue();
       const handlers: DownloadQueueHandlers = {
@@ -2403,6 +2439,32 @@ describe("DownloadQueue", () => {
       expect(createDownloadTask).toHaveBeenCalledTimes(2);
       expect(task.start).toHaveBeenCalledTimes(2);
       expect(task.resume).not.toHaveBeenCalled();
+    });
+
+    it("should treat unknown connectivity (isConnected null) as connected", async () => {
+      const queue = new DownloadQueue();
+      const unknown = {
+        ...mock<NetInfoState>(),
+        isConnected: null,
+        type: "unknown" as NetInfoStateType.unknown,
+      } as NetInfoState;
+
+      await queue.init({
+        domain: "mydomain",
+        netInfoAddEventListener: addEventListener,
+        netInfoFetchState: fetch,
+      });
+      await queue.addUrl("http://foo.com/a.mp3");
+      expect(createDownloadTask).toHaveBeenCalledTimes(1);
+
+      netInfoHandler(unknown);
+      expect(task.stop).not.toHaveBeenCalled();
+
+      // Going offline still stops, and unknown counts as connected again.
+      netInfoHandler(createNetState(false));
+      expect(task.stop).toHaveBeenCalledTimes(1);
+      netInfoHandler(unknown);
+      expect(createDownloadTask).toHaveBeenCalledTimes(2);
     });
 
     it("should accept undefined activeNetworksTypes as []", async () => {

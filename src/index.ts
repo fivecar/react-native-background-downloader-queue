@@ -57,7 +57,8 @@ enum Revival {
  */
 export interface DownloadQueueNetInfoState {
   /**
-   * NetInfo's isConnected. They insist on accepting the null.
+   * NetInfo's isConnected, which is null while connectivity is unknown. Only
+   * false counts as offline.
    */
   isConnected: boolean | null;
   /**
@@ -970,8 +971,12 @@ export default class DownloadQueue {
   private async onNetInfoChanged(
     state: DownloadQueueNetInfoState
   ): Promise<void> {
+    // NetInfo reports isConnected as null while connectivity is unknown (e.g.
+    // at launch, before its first update), so only false means offline.
+    // Treating null as offline would stop downloads that may be running fine,
+    // and they'd restart from scratch.
     const shouldAutoPause =
-      !state.isConnected ||
+      state.isConnected === false ||
       (this.activeNetworkTypes.length > 0 &&
         !this.activeNetworkTypes.includes(state.type));
 
