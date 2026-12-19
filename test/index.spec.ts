@@ -1267,6 +1267,29 @@ describe("DownloadQueue", () => {
   });
 
   describe("Adding", () => {
+    it("deletes the old file when a revived download moves to a new extension", async () => {
+      const queue = new DownloadQueue();
+      const dir = `${RNFS.DocumentDirectoryPath}/DownloadQueue/mydomain`;
+
+      // An unfinished, lazy-deleted spec saved back when urlToPath gave ".dat".
+      await kvfs.write("/mydomain/foo", {
+        id: "foo",
+        url: "http://foo.com/a.mp3",
+        path: `${dir}/foo.dat`,
+        createTime: -(Date.now() + 10000),
+        finished: false,
+      });
+      await queue.init({ domain: "mydomain", urlToPath });
+      expect(unlink).not.toHaveBeenCalled();
+
+      await queue.addUrl("http://foo.com/a.mp3");
+
+      expect(unlink).toHaveBeenCalledWith(`${dir}/foo.dat`);
+      expect(createDownloadTask).toHaveBeenCalledWith(
+        expect.objectContaining({ id: "foo", destination: `${dir}/foo.mp3` })
+      );
+    });
+
     it("should add a url while preserving its extension", async () => {
       const queue = new DownloadQueue();
 
