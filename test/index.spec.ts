@@ -838,6 +838,205 @@ describe("DownloadQueue", () => {
       expect(handlers.onDone).not.toHaveBeenCalled();
     });
 
+    describe("after the home directory moves", () => {
+      // iOS can give the app a new home directory when a new build is
+      // installed over an old one (e.g. a TestFlight or App Store update). The
+      // files move with it, but specs from the previous install still hold
+      // absolute paths into the old directory.
+      const oldDocs =
+        "/var/mobile/Containers/Data/Application/868B2492-0000-4000-8000-000000000000/Documents";
+      const oldPath = `${oldDocs}/DownloadQueue/mydomain/foo.mp3`;
+      const newPath = `${RNFS.DocumentDirectoryPath}/DownloadQueue/mydomain/foo.mp3`;
+
+      async function writeOldSpec(extra: Record<string, unknown> = {}) {
+        await kvfs.write("/mydomain/foo", {
+          id: "foo",
+          url: "http://foo.com/a.mp3",
+          path: oldPath,
+          createTime: Date.now() - 1000,
+          finished: true,
+          ...extra,
+        });
+      }
+
+      it("doesn't re-download or delete finished files", async () => {
+        const queue = new DownloadQueue();
+        const handlers: DownloadQueueHandlers = {
+          onBegin: jest.fn(),
+          onDone: jest.fn(),
+        };
+
+        // The file only exists in the new home directory.
+        (exists as jest.Mock).mockImplementation(path => path === newPath);
+        (readdir as jest.Mock).mockReturnValue(["foo.mp3"]);
+        await writeOldSpec();
+
+        await queue.init({ domain: "mydomain", handlers, urlToPath });
+
+        expect(createDownloadTask).not.toHaveBeenCalled();
+        expect(unlink).not.toHaveBeenCalled();
+        expect(stat).toHaveBeenCalledWith(newPath);
+        expect(handlers.onBegin).toHaveBeenCalledWith(
+          "http://foo.com/a.mp3",
+          8675309
+        );
+        expect(handlers.onDone).toHaveBeenCalledWith(
+          "http://foo.com/a.mp3",
+          newPath
+        );
+        expect(await queue.getAvailableUrl("http://foo.com/a.mp3")).toBe(
+          newPath
+        );
+        expect(await queue.getStatus("http://foo.com/a.mp3")).toEqual({
+          url: "http://foo.com/a.mp3",
+          path: newPath,
+          complete: true,
+        });
+
+        // The fixed path is persisted, and the spec is still finished.
+        expect(await kvfs.read("/mydomain/foo")).toEqual(
+          expect.objectContaining({ path: newPath, finished: true })
+        );
+      });
+
+      it("keeps the stored extension even if urlToPath isn't passed", async () => {
+        const queue = new DownloadQueue();
+
+        (exists as jest.Mock).mockImplementation(path => path === newPath);
+        (readdir as jest.Mock).mockReturnValue(["foo.mp3"]);
+        await writeOldSpec();
+
+        await queue.init({ domain: "mydomain" });
+
+        expect(createDownloadTask).not.toHaveBeenCalled();
+        expect(unlink).not.toHaveBeenCalled();
+        expect(await queue.getAvailableUrl("http://foo.com/a.mp3")).toBe(
+          newPath
+        );
+      });
+
+      it("resumes unfinished downloads in the new directory", async () => {
+        const queue = new DownloadQueue();
+
+        await writeOldSpec({ finished: false });
+        await queue.init({ domain: "mydomain", urlToPath });
+
+        expect(createDownloadTask).toHaveBeenCalledTimes(1);
+        expect(createDownloadTask).toHaveBeenCalledWith(
+          expect.objectContaining({ id: "foo", destination: newPath })
+        );
+      });
+
+      it("re-downloads when the file is really gone", async () => {
+        const queue = new DownloadQueue();
+        const handlers: DownloadQueueHandlers = {
+          onBegin: jest.fn(),
+          onDone: jest.fn(),
+        };
+
+        (exists as jest.Mock).mockReturnValue(false);
+        await writeOldSpec();
+        await queue.init({ domain: "mydomain", handlers, urlToPath });
+
+        expect(createDownloadTask).toHaveBeenCalledWith(
+          expect.objectContaining({ id: "foo", destination: newPath })
+        );
+        expect(handlers.onDone).not.toHaveBeenCalled();
+      });
+
+      it("revives done tasks whose files moved", async () => {
+        const queue = new DownloadQueue();
+        const handlers: DownloadQueueHandlers = {
+          onBegin: jest.fn(),
+          onDone: jest.fn(),
+        };
+
+        task.state = "DONE";
+        task.bytesTotal = 8675309;
+        (getExistingDownloadTasks as jest.Mock).mockReturnValue([task]);
+        (exists as jest.Mock).mockImplementation(path => path === newPath);
+        (readdir as jest.Mock).mockReturnValue(["foo.mp3"]);
+        await writeOldSpec({ finished: false });
+
+        await queue.init({ domain: "mydomain", handlers, urlToPath });
+
+        expect(createDownloadTask).not.toHaveBeenCalled();
+        expect(handlers.onDone).toHaveBeenCalledWith(
+          "http://foo.com/a.mp3",
+          newPath
+        );
+      });
+
+      it("deletes lazy-deleted files from the new directory", async () => {
+        const queue = new DownloadQueue();
+        const deleteTime = Date.now() + 1000;
+
+        (exists as jest.Mock).mockImplementation(path => path === newPath);
+        (readdir as jest.Mock).mockReturnValue(["foo.mp3"]);
+        await writeOldSpec({ createTime: -deleteTime });
+
+        await queue.init({ domain: "mydomain", urlToPath });
+        expect(unlink).not.toHaveBeenCalled();
+
+        await advanceThroughNextTimersAndPromises();
+        expect(unlink).toHaveBeenCalledWith(newPath);
+        expect(unlink).not.toHaveBeenCalledWith(oldPath);
+      });
+
+      it("falls back to a fresh path when the stored one isn't ours", async () => {
+        const queue = new DownloadQueue();
+
+        (exists as jest.Mock).mockImplementation(path => path === newPath);
+        (readdir as jest.Mock).mockReturnValue(["foo.mp3"]);
+        await kvfs.write("/mydomain/foo", {
+          id: "foo",
+          url: "http://foo.com/a.mp3",
+          createTime: Date.now() - 1000,
+          finished: true,
+        });
+        await kvfs.write("/mydomain/bar", {
+          id: "bar",
+          url: "http://bar.com/b.mp3",
+          path: `${oldDocs}/somewhere/else.mp3`,
+          createTime: Date.now() - 1000,
+          finished: false,
+        });
+
+        await queue.init({ domain: "mydomain", urlToPath });
+
+        expect(await queue.getAvailableUrl("http://foo.com/a.mp3")).toBe(
+          newPath
+        );
+        expect(createDownloadTask).toHaveBeenCalledTimes(1);
+        expect(createDownloadTask).toHaveBeenCalledWith(
+          expect.objectContaining({
+            id: "bar",
+            destination: `${RNFS.DocumentDirectoryPath}/DownloadQueue/mydomain/bar.mp3`,
+          })
+        );
+        expect(unlink).not.toHaveBeenCalled();
+      });
+
+      it("doesn't rewrite specs whose paths are already current", async () => {
+        const queue = new DownloadQueue();
+
+        (exists as jest.Mock).mockReturnValue(true);
+        await kvfs.write("/mydomain/foo", {
+          id: "foo",
+          url: "http://foo.com/a.mp3",
+          path: newPath,
+          createTime: Date.now() - 1000,
+          finished: true,
+        });
+        const writeSpy = jest.spyOn(KVFS.prototype, "write");
+
+        await queue.init({ domain: "mydomain", urlToPath });
+
+        expect(writeSpy).not.toHaveBeenCalled();
+        writeSpy.mockRestore();
+      });
+    });
+
     it("enforces netInfo callbacks when activeNetworkTypes is passed", async () => {
       const queue = new DownloadQueue();
 

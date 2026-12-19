@@ -266,6 +266,12 @@ export default class DownloadQueue {
     );
 
     this.specs = loadedSpecs.filter(spec => !deleteIds.has(spec.id));
+
+    // Fix up paths before anything checks whether files exist. Otherwise a
+    // moved home directory makes every finished download look missing, and we
+    // download them all over again.
+    await Promise.all(this.specs.map(spec => this.rebaseSpecPath(spec)));
+
     this.active = startActive;
     this.isPausedByUser = !startActive;
 
@@ -1010,6 +1016,34 @@ export default class DownloadQueue {
       }
 
       spec.finished = false; // We're not really finished, it seems.
+      await this.kvfs.write(this.keyFromId(spec.id), spec);
+    }
+  }
+
+  /**
+   * Specs store absolute paths, but iOS can move an app's home directory
+   * (e.g. `.../Application/<UUID>/Documents`) when a new build is installed
+   * over an old one, including TestFlight and App Store updates. The files move
+   * along with it, so a stale path doesn't mean the file is gone. Every file we
+   * download lives directly in our domain's directory, named by spec id (plus
+   * any extension), so we rebuild the path onto the current directory and
+   * persist it if it changed.
+   */
+  private async rebaseSpecPath(spec: Spec) {
+    const filename = spec.path
+      ? spec.path.substring(spec.path.lastIndexOf("/") + 1)
+      : "";
+    const [basename] = splitFilenameFromExtension(filename);
+    // Keep the stored filename (and thus its extension) when it's ours, even if
+    // urlToPath would now give a different extension. Otherwise fall back to
+    // the path we'd assign today.
+    const path =
+      basename === spec.id
+        ? `${this.getDomainedBasePath()}/${filename}`
+        : this.pathFromId(spec.id, this.extensionFromUri(spec.url));
+
+    if (spec.path !== path) {
+      spec.path = path;
       await this.kvfs.write(this.keyFromId(spec.id), spec);
     }
   }
