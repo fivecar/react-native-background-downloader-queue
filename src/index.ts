@@ -10,6 +10,14 @@ import { Platform } from "react-native";
 import RNFS from "react-native-fs";
 import uuid from "react-uuid";
 
+/**
+ * Tasks the native downloader reports from a previous session. Unlike the
+ * exported DownloadTask interface, these carry `destination` (on Android).
+ */
+type ExistingDownloadTask = Awaited<
+  ReturnType<typeof getExistingDownloadTasks>
+>[number];
+
 interface Spec {
   id: string;
   url: string;
@@ -230,10 +238,9 @@ export default class DownloadQueue {
       NSURLIsExcludedFromBackupKey: true,
     });
 
-    const [specData, existingTasks, dirFilenames] = await Promise.all([
+    const [specData, existingTasks] = await Promise.all([
       this.kvfs.readMulti<Spec>(`${this.keyFromId("")}*`),
       getExistingDownloadTasks(),
-      this.getDirFilenames(),
     ]);
     const now = Date.now();
     const seenUrls = new Set<string>();
@@ -266,6 +273,12 @@ export default class DownloadQueue {
     );
 
     this.specs = loadedSpecs.filter(spec => !deleteIds.has(spec.id));
+
+    // Fix up paths before anything checks whether files exist. Otherwise a
+    // moved home directory makes every finished download look missing, and we
+    // download them all over again.
+    await Promise.all(this.specs.map(spec => this.rebaseSpecPath(spec)));
+
     this.active = startActive;
     this.isPausedByUser = !startActive;
 
@@ -339,22 +352,21 @@ export default class DownloadQueue {
       })
     );
 
-    // Delete any files that don't have a spec
-    const orphanedFiles = dirFilenames.map(splitFilenameFromExtension).filter(
-      // Remember that spec.id doesn't have an extension! So use basename.
-      ([basename]) => !this.specs.some(spec => spec.id === basename)
+    // Delete every file that no spec owns now, matching on the exact filename.
+    // Matching on id alone would keep stale files, like a partial download
+    // left under an extension that urlToPath no longer gives. Paths that move
+    // later in this session are swept on the next init(). This relies on
+    // setSpecPath() assigning spec.path before it awaits, since start() doesn't
+    // await it.
+    const ownedFilenames = new Set(
+      this.specs.map(spec => filenameFromPath(spec.path))
     );
-    if (orphanedFiles.length) {
-      await Promise.all(
-        orphanedFiles.map(([basename, ext]) => {
-          try {
-            return RNFS.unlink(this.pathFromId(basename, ext));
-          } catch {
-            // Ignore errors
-          }
-        })
-      );
-    }
+    const dirFilenames = await this.getDirFilenames();
+    await Promise.all(
+      dirFilenames
+        .filter(filename => !ownedFilenames.has(filename))
+        .map(filename => this.unlinkQuietly(this.pathFromFilename(filename)))
+    );
 
     this.scheduleDeletions(
       this.specs.filter(spec => -spec.createTime > now),
@@ -485,16 +497,9 @@ export default class DownloadQueue {
         this.scheduleDeletions([spec], Date.now());
       }
     } else {
-      // Run serially because we definitely want to delete the spec from
-      // storage, but unlink could (acceptably) throw if the file doesn't exist.
       await this.kvfs.rm(this.keyFromId(spec.id));
       this.specs.splice(index, 1);
-
-      try {
-        await RNFS.unlink(spec.path);
-      } catch {
-        // Expected for missing files
-      }
+      await this.unlinkQuietly(spec.path);
     }
   }
 
@@ -673,18 +678,18 @@ export default class DownloadQueue {
   }
 
   private start(spec: Spec) {
+    // Downloads always go to the path we'd assign today, which picks up any
+    // change in urlToPath's extension. Nothing is downloading this spec when
+    // start() is called, so a file at the old path is a stale partial: delete
+    // it rather than leave it for the next init() to sweep. We don't await
+    // either step, to keep start() synchronous for its callers; setSpecPath()
+    // never throws, and spec.path is updated before it returns its promise.
     const path = this.pathFromId(spec.id, this.extensionFromUri(spec.url));
 
-    // This can happen in cases where you install a new build over an old one.
-    // The old home directory is gone, and yet you have a bunch of specs that
-    // refer to the old directory. So we update those dynamically here.
     if (spec.path !== path) {
-      spec.path = path;
-      // We're playing a little fast and loose here, not awaiting the write, to
-      // simplify expectations of callers who classically expected a synchronous
-      // function. In theory, failing this silently async is harmless.
-      void this.kvfs.write(this.keyFromId(spec.id), spec);
+      void this.unlinkQuietly(spec.path);
     }
+    void this.setSpecPath(spec, path);
 
     const task = createDownloadTask({
       id: spec.id,
@@ -853,11 +858,7 @@ export default class DownloadQueue {
     await Promise.all(
       toDelete.map(async spec => {
         await this.kvfs.rm(this.keyFromId(spec.id));
-        try {
-          await RNFS.unlink(spec.path);
-        } catch {
-          // Expected for missing files
-        }
+        await this.unlinkQuietly(spec.path);
       })
     );
     this.specs = this.specs.filter(spec => !delIds.has(spec.id));
@@ -887,10 +888,19 @@ export default class DownloadQueue {
     }
   }
 
-  private async reviveTask(task: DownloadTask) {
+  private async reviveTask(task: ExistingDownloadTask) {
     const spec = this.specs.find(spec => spec.id === task.id);
 
     if (spec) {
+      // The native task's destination (only reported on Android) is where its
+      // bytes actually go. It can differ from the stored path if start() moved
+      // the spec to a new extension but the save was lost, so trust the task.
+      if (task.destination) {
+        await this.setSpecPath(
+          spec,
+          this.pathFromFilename(filenameFromPath(task.destination))
+        );
+      }
       await this.reconcileFinishStateWithFile(spec);
     }
 
@@ -980,15 +990,11 @@ export default class DownloadQueue {
           this.handlers?.onDone?.(spec.url, spec.path);
         }
       } else {
-        try {
-          // There might be a partially downloaded file on disk. We need to
-          // get rid of it in case a lazy-delete spec is revived, at which
-          // point an existing file on disk will be taken to be a
-          // successfully downloaded one.
-          await RNFS.unlink(spec.path);
-        } catch {
-          // Expected for missing files
-        }
+        // There might be a partially downloaded file on disk. We need to get
+        // rid of it in case a lazy-delete spec is revived, at which point an
+        // existing file on disk will be taken to be a successfully downloaded
+        // one.
+        await this.unlinkQuietly(spec.path);
       }
     }
   }
@@ -1001,8 +1007,9 @@ export default class DownloadQueue {
   private async reconcileFinishStateWithFile(spec: Spec) {
     if (spec.finished) {
       // Once in a while we think the spec is finished but the file isn't
-      // on disk. This can happen when XCode installs a new build, and
-      // sometimes through TestFlight.
+      // on disk. A moved home directory used to cause this (see
+      // rebaseSpecPath), but files can still get flushed, e.g. in the
+      // simulator when XCode installs a new build.
       const exists = await RNFS.exists(spec.path);
 
       if (exists) {
@@ -1014,6 +1021,46 @@ export default class DownloadQueue {
     }
   }
 
+  /**
+   * Specs store absolute paths, but iOS can move an app's home directory
+   * (e.g. `.../Application/<UUID>/Documents`) when a new build is installed
+   * over an old one, including TestFlight and App Store updates. The files move
+   * along with it, so a stale path doesn't mean the file is gone. Every file we
+   * download lives directly in our domain's directory, named by spec id (plus
+   * any extension), so we rebuild the path onto the current directory and
+   * persist it if it changed.
+   */
+  private async rebaseSpecPath(spec: Spec) {
+    // Spec.path is typed as a string, but guard against corrupt records.
+    const filename = spec.path ? filenameFromPath(spec.path) : "";
+    const [basename, storedExtension] = splitFilenameFromExtension(filename);
+    // Keep the stored extension when the filename is ours, even if urlToPath
+    // would now give a different one. Otherwise fall back to the path we'd
+    // assign today.
+    const extension =
+      basename === spec.id ? storedExtension : this.extensionFromUri(spec.url);
+
+    await this.setSpecPath(spec, this.pathFromId(spec.id, extension));
+  }
+
+  /**
+   * Points a spec at a new path and saves it, if the path changed. Saving can
+   * fail (e.g. on a full disk) without harm: init() rebuilds every path anyway,
+   * so the next launch tries again. So we keep the new path in memory and never
+   * throw.
+   */
+  private async setSpecPath(spec: Spec, path: string) {
+    if (spec.path === path) {
+      return;
+    }
+    spec.path = path;
+    try {
+      await this.kvfs.write(this.keyFromId(spec.id), spec);
+    } catch {
+      // See above: retried on the next init().
+    }
+  }
+
   private isTaskDownloading(task: DownloadTask) {
     return ["DOWNLOADING", "PAUSED"].includes(task.state);
   }
@@ -1021,19 +1068,7 @@ export default class DownloadQueue {
   private extensionFromUri(uri: string) {
     const path = this.urlToPath?.(uri);
 
-    if (path) {
-      const filename = path.split("/").pop();
-
-      if (filename) {
-        const parts = filename.split(".");
-
-        if (parts.length > 1) {
-          // eslint-disable-next-line @typescript-eslint/no-non-null-assertion
-          return parts.pop()!;
-        }
-      }
-    }
-    return "";
+    return path ? splitFilenameFromExtension(filenameFromPath(path))[1] : "";
   }
 
   private async getDirFilenames() {
@@ -1050,10 +1085,25 @@ export default class DownloadQueue {
   }
 
   private pathFromId(id: string, extension: string) {
-    return (
-      `${this.getDomainedBasePath()}/${id}` +
-      (extension.length > 0 ? `.${extension}` : "")
+    return this.pathFromFilename(
+      extension.length > 0 ? `${id}.${extension}` : id
     );
+  }
+
+  private pathFromFilename(filename: string) {
+    return `${this.getDomainedBasePath()}/${filename}`;
+  }
+
+  /**
+   * Deletes a file we no longer need, best effort: it may already be gone, and
+   * init() sweeps anything else left over on the next launch.
+   */
+  private async unlinkQuietly(path: string) {
+    try {
+      await RNFS.unlink(path);
+    } catch {
+      // Expected for missing files.
+    }
   }
 
   private keyFromId(id: string) {
@@ -1068,6 +1118,10 @@ export default class DownloadQueue {
       throw new Error("DownloadQueue not initialized");
     }
   }
+}
+
+function filenameFromPath(path: string): string {
+  return path.substring(path.lastIndexOf("/") + 1);
 }
 
 function splitFilenameFromExtension(filename: string): [string, string] {
