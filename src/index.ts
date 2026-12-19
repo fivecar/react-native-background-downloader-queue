@@ -10,6 +10,14 @@ import { Platform } from "react-native";
 import RNFS from "react-native-fs";
 import uuid from "react-uuid";
 
+/**
+ * Tasks the native downloader reports from a previous session. Unlike the
+ * exported DownloadTask interface, these carry `destination` (on Android).
+ */
+type ExistingDownloadTask = Awaited<
+  ReturnType<typeof getExistingDownloadTasks>
+>[number];
+
 interface Spec {
   id: string;
   url: string;
@@ -230,10 +238,9 @@ export default class DownloadQueue {
       NSURLIsExcludedFromBackupKey: true,
     });
 
-    const [specData, existingTasks, dirFilenames] = await Promise.all([
+    const [specData, existingTasks] = await Promise.all([
       this.kvfs.readMulti<Spec>(`${this.keyFromId("")}*`),
       getExistingDownloadTasks(),
-      this.getDirFilenames(),
     ]);
     const now = Date.now();
     const seenUrls = new Set<string>();
@@ -345,22 +352,20 @@ export default class DownloadQueue {
       })
     );
 
-    // Delete every file that no spec owns. By now each spec's path is final
-    // (rebased above, or moved to a new extension by start()), so match on the
-    // exact filename. Matching on id alone would keep stale files like a
-    // partial download left under an extension that urlToPath no longer gives.
+    // Delete every file that no spec owns now, matching on the exact filename.
+    // Matching on id alone would keep stale files, like a partial download
+    // left under an extension that urlToPath no longer gives. Paths that move
+    // later in this session are swept on the next init(). This relies on
+    // setSpecPath() assigning spec.path before it awaits, since start() doesn't
+    // await it.
     const ownedFilenames = new Set(
       this.specs.map(spec => filenameFromPath(spec.path))
     );
+    const dirFilenames = await this.getDirFilenames();
     await Promise.all(
       dirFilenames
         .filter(filename => !ownedFilenames.has(filename))
-        .map(filename =>
-          RNFS.unlink(this.pathFromFilename(filename)).catch(() => {
-            // Best effort: the file may already be gone, and the next init()
-            // sweeps again anyway.
-          })
-        )
+        .map(filename => this.unlinkQuietly(this.pathFromFilename(filename)))
     );
 
     this.scheduleDeletions(
@@ -492,16 +497,9 @@ export default class DownloadQueue {
         this.scheduleDeletions([spec], Date.now());
       }
     } else {
-      // Run serially because we definitely want to delete the spec from
-      // storage, but unlink could (acceptably) throw if the file doesn't exist.
       await this.kvfs.rm(this.keyFromId(spec.id));
       this.specs.splice(index, 1);
-
-      try {
-        await RNFS.unlink(spec.path);
-      } catch {
-        // Expected for missing files
-      }
+      await this.unlinkQuietly(spec.path);
     }
   }
 
@@ -681,13 +679,17 @@ export default class DownloadQueue {
 
   private start(spec: Spec) {
     // Downloads always go to the path we'd assign today, which picks up any
-    // change in urlToPath's extension. We don't await saving the path, to keep
-    // start() synchronous for its callers; setSpecPath() never throws, and
-    // spec.path is updated before it returns its promise.
-    void this.setSpecPath(
-      spec,
-      this.pathFromId(spec.id, this.extensionFromUri(spec.url))
-    );
+    // change in urlToPath's extension. Nothing is downloading this spec when
+    // start() is called, so a file at the old path is a stale partial: delete
+    // it rather than leave it for the next init() to sweep. We don't await
+    // either step, to keep start() synchronous for its callers; setSpecPath()
+    // never throws, and spec.path is updated before it returns its promise.
+    const path = this.pathFromId(spec.id, this.extensionFromUri(spec.url));
+
+    if (spec.path !== path) {
+      void this.unlinkQuietly(spec.path);
+    }
+    void this.setSpecPath(spec, path);
 
     const task = createDownloadTask({
       id: spec.id,
@@ -856,11 +858,7 @@ export default class DownloadQueue {
     await Promise.all(
       toDelete.map(async spec => {
         await this.kvfs.rm(this.keyFromId(spec.id));
-        try {
-          await RNFS.unlink(spec.path);
-        } catch {
-          // Expected for missing files
-        }
+        await this.unlinkQuietly(spec.path);
       })
     );
     this.specs = this.specs.filter(spec => !delIds.has(spec.id));
@@ -890,10 +888,19 @@ export default class DownloadQueue {
     }
   }
 
-  private async reviveTask(task: DownloadTask) {
+  private async reviveTask(task: ExistingDownloadTask) {
     const spec = this.specs.find(spec => spec.id === task.id);
 
     if (spec) {
+      // The native task's destination (only reported on Android) is where its
+      // bytes actually go. It can differ from the stored path if start() moved
+      // the spec to a new extension but the save was lost, so trust the task.
+      if (task.destination) {
+        await this.setSpecPath(
+          spec,
+          this.pathFromFilename(filenameFromPath(task.destination))
+        );
+      }
       await this.reconcileFinishStateWithFile(spec);
     }
 
@@ -983,15 +990,11 @@ export default class DownloadQueue {
           this.handlers?.onDone?.(spec.url, spec.path);
         }
       } else {
-        try {
-          // There might be a partially downloaded file on disk. We need to
-          // get rid of it in case a lazy-delete spec is revived, at which
-          // point an existing file on disk will be taken to be a
-          // successfully downloaded one.
-          await RNFS.unlink(spec.path);
-        } catch {
-          // Expected for missing files
-        }
+        // There might be a partially downloaded file on disk. We need to get
+        // rid of it in case a lazy-delete spec is revived, at which point an
+        // existing file on disk will be taken to be a successfully downloaded
+        // one.
+        await this.unlinkQuietly(spec.path);
       }
     }
   }
@@ -1089,6 +1092,18 @@ export default class DownloadQueue {
 
   private pathFromFilename(filename: string) {
     return `${this.getDomainedBasePath()}/${filename}`;
+  }
+
+  /**
+   * Deletes a file we no longer need, best effort: it may already be gone, and
+   * init() sweeps anything else left over on the next launch.
+   */
+  private async unlinkQuietly(path: string) {
+    try {
+      await RNFS.unlink(path);
+    } catch {
+      // Expected for missing files.
+    }
   }
 
   private keyFromId(id: string) {
