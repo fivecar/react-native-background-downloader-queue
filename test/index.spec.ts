@@ -2648,6 +2648,49 @@ describe("DownloadQueue", () => {
     });
   });
 
+  describe("Network gate during init", () => {
+    // Real NetInfo calls a new listener right away with the current state.
+    function addListenerReportingWifi(handler: (state: NetInfoState) => void) {
+      handler({
+        ...mock<NetInfoState>(),
+        isConnected: true,
+        type: "wifi" as NetInfoStateType.wifi,
+      } as NetInfoState);
+      return jest.fn();
+    }
+
+    it("starts each pending spec once when the gate opens as init() subscribes", async () => {
+      const queue = new DownloadQueue();
+      const created = mockTaskPerDownload();
+
+      task.state = "STOPPED";
+      (getExistingDownloadTasks as jest.Mock).mockReturnValue([task]);
+      (fetch as jest.Mock).mockResolvedValueOnce({
+        isConnected: true,
+        type: "cellular",
+      });
+      await kvfs.write("/mydomain/foo", {
+        ...SPEC_FOO,
+        createTime: Date.now() - 1000,
+      });
+      await kvfs.write("/mydomain/boo", {
+        id: "boo",
+        url: "http://boo.com/a.mp3",
+        path: `${RNFS.DocumentDirectoryPath}/DownloadQueue/mydomain/boo`,
+        createTime: Date.now() - 1000,
+      });
+
+      await queue.init({
+        domain: "mydomain",
+        activeNetworkTypes: ["wifi"],
+        netInfoAddEventListener: addListenerReportingWifi,
+        netInfoFetchState: fetch,
+      });
+
+      expect(created.map(t => t.id).sort()).toEqual(["boo", "foo"]);
+    });
+  });
+
   describe("Retrying errored downloads", () => {
     it("should retry errored downloads", async () => {
       const queue = new DownloadQueue();
@@ -2781,6 +2824,30 @@ describe("DownloadQueue", () => {
       await queue.resumeAll();
       expect(jest.getTimerCount()).toBe(1);
       expect(createDownloadTask).toHaveBeenCalledTimes(1);
+
+      await queue.terminate(); // Don't leave timers floating after this test
+    });
+
+    it("should keep retrying when resumed while a pause is still stopping", async () => {
+      const queue = new DownloadQueue();
+      const created = mockTaskPerDownload();
+
+      await queue.init({ domain: "mydomain" });
+      await queue.addUrl("http://foo.com/a.mp3");
+      await queue.addUrl("http://boo.com/a.mp3");
+
+      const [[errorer]] = (
+        created[0].error as jest.Mock<TaskWithHandlers, [ErrorHandler]>
+      ).mock.calls;
+
+      errorer({ error: "something went wrong", errorCode: 500 });
+      expect(jest.getTimerCount()).toBe(1);
+
+      const pausing = queue.pauseAll();
+
+      await queue.resumeAll();
+      await pausing;
+      expect(jest.getTimerCount()).toBe(1);
 
       await queue.terminate(); // Don't leave timers floating after this test
     });
@@ -3057,19 +3124,37 @@ describe("DownloadQueue", () => {
       task._begin!({ expectedBytes: 300, headers: {} });
       // eslint-disable-next-line @typescript-eslint/no-non-null-assertion
       task._progress!({ bytesDownloaded: 500, bytesTotal: 1000 });
+      // eslint-disable-next-line @typescript-eslint/no-non-null-assertion
+      task._error!({ error: "foo", errorCode: 500 });
       // eslint-disable-next-line @typescript-eslint/no-non-null-assertion, @typescript-eslint/await-thenable
       await task._done!({
         location: "whatever",
         bytesDownloaded: 8675309,
         bytesTotal: 8675309,
       });
-      // eslint-disable-next-line @typescript-eslint/no-non-null-assertion
-      task._error!({ error: "foo", errorCode: 500 });
 
       expect(handlers.onBegin).toHaveBeenCalledTimes(1);
       expect(handlers.onProgress).toHaveBeenCalledTimes(1);
-      expect(handlers.onDone).toHaveBeenCalledTimes(1);
       expect(handlers.onError).toHaveBeenCalledTimes(1);
+      expect(handlers.onDone).toHaveBeenCalledTimes(1);
+    });
+
+    it("should ignore errors from tasks it no longer tracks", async () => {
+      const handlers: DownloadQueueHandlers = { onError: jest.fn() };
+      const queue = new DownloadQueue();
+      const created = mockTaskPerDownload();
+
+      await queue.init({ domain: "mydomain", handlers });
+      await queue.addUrl("http://foo.com/a.mp3");
+      await queue.removeUrl("http://foo.com/a.mp3");
+
+      const [[errorer]] = (
+        created[0].error as jest.Mock<TaskWithHandlers, [ErrorHandler]>
+      ).mock.calls;
+
+      errorer({ error: "cancelled", errorCode: -999 });
+      expect(handlers.onError).not.toHaveBeenCalled();
+      expect(jest.getTimerCount()).toBe(0);
     });
 
     it("reports fraction 0 when total size is unknown", async () => {

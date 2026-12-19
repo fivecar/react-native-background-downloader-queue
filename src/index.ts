@@ -44,7 +44,7 @@ const ERROR_RETRY_DELAY_MS = 60 * 1000;
 enum Revival {
   /** Track it as-is (it's running or resumable). */
   Keep,
-  /** Stop it, then download the spec again (or leave it pending if inactive). */
+  /** Stop it and leave its spec pending, for init() to start again. */
   Restart,
   /** Stop it and don't download again (finished, or handed to error retry). */
   Discard,
@@ -327,13 +327,6 @@ export default class DownloadQueue {
       const state = await this.netInfoFetchState!();
 
       await this.onNetInfoChanged(state);
-      this.netInfoUnsubscriber = netInfoAddEventListener(
-        (state: DownloadQueueNetInfoState) => {
-          // The caller's listener signature is synchronous (it comes from
-          // NetInfo.addEventListener), so we can't await this here.
-          void this.onNetInfoChanged(state);
-        }
-      );
     }
 
     // First revive tasks that were working in the background
@@ -341,7 +334,8 @@ export default class DownloadQueue {
       await Promise.all(existingTasks.map(task => this.reviveTask(task)));
     }
 
-    // Now start downloads for specs that haven't finished
+    // Settle the finished state of specs without tasks, so that the unfinished
+    // ones are pending.
     await Promise.all(
       this.specs.map(async spec => {
         if (
@@ -362,13 +356,16 @@ export default class DownloadQueue {
             // File doesn't exist, treat as not finished
             spec.finished = false;
             await this.kvfs.write(this.keyFromId(spec.id), spec);
-            this.startIfActive(spec);
           }
-        } else {
-          this.startIfActive(spec);
         }
       })
     );
+
+    // Start everything pending in one place, now that revivals and finish
+    // states have settled. This includes revived tasks we had to restart.
+    if (this.active) {
+      this.startPendingSpecs();
+    }
 
     // Delete every file that no spec owns now, matching on the exact filename.
     // Matching on id alone would keep stale files, like a partial download
@@ -391,6 +388,19 @@ export default class DownloadQueue {
       now
     );
 
+    // Only listen for network changes once init()'s own starts are done.
+    // Otherwise the gate opening mid-init() would start pending specs that
+    // init() then starts again, giving one id two native tasks.
+    if (netInfoAddEventListener) {
+      this.netInfoUnsubscriber = netInfoAddEventListener(
+        (state: DownloadQueueNetInfoState) => {
+          // The caller's listener signature is synchronous (it comes from
+          // NetInfo.addEventListener), so we can't await this here.
+          void this.onNetInfoChanged(state);
+        }
+      );
+    }
+
     this.inited = true;
   }
 
@@ -408,10 +418,7 @@ export default class DownloadQueue {
     this.urlToPath = undefined;
     this.inited = false;
     this.erroredIds.clear();
-    if (this.errorTimer) {
-      clearInterval(this.errorTimer);
-      this.errorTimer = null;
-    }
+    this.stopErrorTimer();
     if (this.netInfoUnsubscriber) {
       this.netInfoUnsubscriber();
       this.netInfoUnsubscriber = undefined;
@@ -634,26 +641,24 @@ export default class DownloadQueue {
    * and restarting costs the partial bytes, but always completes.
    */
   private async pauseAllInternal(): Promise<void> {
+    // Settle all state before awaiting, so a resumeAll() during the await
+    // isn't undone afterwards.
     this.active = false;
+    this.stopErrorTimer();
 
     const stoppingTasks = this.tasks;
 
     this.tasks = [];
     await Promise.all(stoppingTasks.map(task => task.stop()));
-
-    if (this.errorTimer) {
-      clearInterval(this.errorTimer);
-      this.errorTimer = null;
-    }
   }
 
   /**
    * Resumes all downloads that were previously paused, and starts any urls
    * added while paused. Calling it again while already active does nothing.
-   * If you init() with startActive === false, you'll want to call this at some point or else
-   * downloads will never happen. Also, downloads will only proceed if the
-   * network connection type passes the `activeNetworkTypes` filter (which by
-   * default allows all connection types).
+   * If you init() with startActive === false, you'll want to call this at
+   * some point or else downloads will never happen. Also, downloads will only
+   * proceed if the network connection type passes the `activeNetworkTypes`
+   * filter (which by default allows all connection types).
    */
   async resumeAll(): Promise<void> {
     this.verifyInitialized();
@@ -669,15 +674,18 @@ export default class DownloadQueue {
   private async resumeAllInternal(): Promise<void> {
     this.active = true;
 
-    // The only PAUSED tasks we hold are ones revived from a previous launch
-    // while inactive: real suspended tasks that the OS can resume. Tasks
-    // already DOWNLOADING (e.g. revived ones we let keep running) are left
-    // alone, so calling this twice is harmless.
+    // The only PAUSED tasks we hold were revived from a previous launch while
+    // inactive: e.g. paused by an older version of this library, or recreated
+    // by the native module from stored resume data. We resume rather than
+    // restart them, to keep their resume data where the server supports it.
+    // If the resume fails (e.g. a recreated task's signed redirect url has
+    // expired), the native module reports an error and the retry timer
+    // restarts the spec from its url. Tasks already DOWNLOADING (e.g. revived
+    // ones we let keep running) are left alone, so calling this twice is
+    // harmless.
     const suspendedTasks = this.tasks.filter(task => task.state === "PAUSED");
 
-    this.specs
-      .filter(spec => this.isPending(spec))
-      .forEach(spec => this.start(spec));
+    this.startPendingSpecs();
     await Promise.all(suspendedTasks.map(task => task.resume()));
 
     if (this.erroredIds.size > 0) {
@@ -715,9 +723,8 @@ export default class DownloadQueue {
     }
 
     this.erroredIds.delete(id);
-    if (this.erroredIds.size === 0 && this.errorTimer) {
-      clearInterval(this.errorTimer);
-      this.errorTimer = null;
+    if (this.erroredIds.size === 0) {
+      this.stopErrorTimer();
     }
     return task;
   }
@@ -769,8 +776,23 @@ export default class DownloadQueue {
       !spec.finished &&
       spec.createTime > 0 &&
       !this.erroredIds.has(spec.id) &&
-      !this.tasks.some(task => task.id === spec.id)
+      !this.isTracked(spec.id)
     );
+  }
+
+  private startPendingSpecs() {
+    this.specs
+      .filter(spec => this.isPending(spec))
+      .forEach(spec => this.start(spec));
+  }
+
+  /**
+   * Whether we're tracking a task with this id. Callbacks from tasks we've
+   * since stopped or removed can still arrive on the JS bridge, and must be
+   * ignored.
+   */
+  private isTracked(id: string): boolean {
+    return this.tasks.some(task => task.id === id);
   }
 
   /**
@@ -806,15 +828,16 @@ export default class DownloadQueue {
         // The task may have been removed (e.g. via removeUrl) before a trailing
         // begin callback already queued on the JS bridge fires. Like doDone, we
         // no-op so we don't notify clients about a download that's gone.
-        if (!this.tasks.some(t => t.id === task.id)) {
+        if (!this.isTracked(task.id)) {
           return;
         }
         this.handlers?.onBegin?.(url, data.expectedBytes);
       })
       .progress(({ bytesDownloaded, bytesTotal }) => {
-        // See note in begin() above: a trailing progress callback can fire after
-        // the task has been removed, so we no-op to avoid re-notifying clients.
-        if (!this.tasks.some(t => t.id === task.id)) {
+        // See note in begin() above: a trailing progress callback can fire
+        // after the task has been removed, so we no-op to avoid re-notifying
+        // clients.
+        if (!this.isTracked(task.id)) {
           return;
         }
         // bytesTotal can be -1 (unknown Content-Length) or 0, in which case we
@@ -826,6 +849,11 @@ export default class DownloadQueue {
       // eslint-disable-next-line @typescript-eslint/no-misused-promises
       .done(async () => await this.doDone(url, task))
       .error(error => {
+        // See note in begin() above. A stale error mustn't mark a removed url
+        // as errored, or a stopped one that's pending a restart.
+        if (!this.isTracked(task.id)) {
+          return;
+        }
         this.removeTask(task.id);
         this.handlers?.onError?.(url, error);
 
@@ -868,6 +896,13 @@ export default class DownloadQueue {
       this.errorTimer = setInterval(() => {
         this.retryErroredTasks();
       }, ERROR_RETRY_DELAY_MS);
+    }
+  }
+
+  private stopErrorTimer() {
+    if (this.errorTimer) {
+      clearInterval(this.errorTimer);
+      this.errorTimer = null;
     }
   }
 
@@ -1019,11 +1054,8 @@ export default class DownloadQueue {
         // Downloader docs say every task needs to be paused or stopped. Stop
         // before any restart: the new task reuses this id, so stopping
         // afterwards would cancel the new download instead.
+        // A Restart leaves the spec pending, for init() to start.
         await task.stop();
-        if (revival === Revival.Restart) {
-          // If inactive, the spec stays pending for resumeAllInternal().
-          this.startIfActive(spec);
-        }
       }
     } else {
       if (this.isTaskDownloading(task)) {
