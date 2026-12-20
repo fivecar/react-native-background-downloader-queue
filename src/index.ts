@@ -42,17 +42,27 @@ const ERROR_RETRY_DELAY_MS = 60 * 1000;
  * The native downloader reports a failed HTTP response's status as the task's
  * errorCode (iOS: an NSURLErrorDomain error whose code is the status; Android:
  * DownloadManager's COLUMN_REASON, or the resumable downloader's status).
- * Other failures use codes outside this range: negative NSURLError codes on
- * iOS, DownloadManager's 1000+ ERROR_* reasons on Android.
+ * errorCode carries no domain, so reading it as a status is best effort: most
+ * other failures fall outside this range (negative NSURLError codes on iOS,
+ * DownloadManager's 1000+ ERROR_* reasons on Android), but iOS reports a
+ * failure to move the finished file by its Cocoa file error code (e.g. 260,
+ * 512-518), which lands inside it. None of those is a status we act on.
  */
 const MIN_HTTP_STATUS = 100;
 const MAX_HTTP_STATUS = 599;
 
+/** The server says the url was removed on purpose, so retrying can't help. */
+const HTTP_GONE = 410;
+
 /**
- * HTTP statuses that mean the url itself is gone, so retrying it can't help.
- * Everything else, including 408 and 429, is treated as transient.
+ * Usually as final as 410, but CDNs also answer it for a while (a file
+ * published before it has propagated, a flaky edge), so it only counts as
+ * permanent once it repeats.
  */
-const PERMANENT_HTTP_STATUSES: ReadonlySet<number> = new Set([404, 410]);
+const HTTP_NOT_FOUND = 404;
+
+/** Consecutive 404s, one per retry, after which a url counts as gone. */
+const NOT_FOUND_FAILURES_BEFORE_PERMANENT = 2;
 
 /**
  * What reviveTask() does with a task the OS still had from a previous launch.
@@ -112,30 +122,25 @@ export interface DownloadQueueStatus {
  * Details about a failed download, passed to `onError`.
  */
 export interface DownloadQueueErrorInfo {
-  /** The HTTP status of the failed response, if the failure was one. */
+  /**
+   * The HTTP status of the failed response, if the failure was one. Best
+   * effort: on iOS, a few file-system errors also report codes in 100-599.
+   */
   httpStatus?: number;
   /**
-   * True if retrying can't help, because the server says the url is gone (HTTP
-   * 404 or 410). DownloadQueue doesn't retry these. It tries again only when
-   * the url is removed and added back, or on the next init().
+   * True if retrying can't help, because the server says the url is gone:
+   * HTTP 410, or 404 on consecutive tries. DownloadQueue doesn't retry these.
+   * It tries again only when the url is removed and added back, or on the next
+   * init().
    */
   permanent: boolean;
 }
 
-/**
- * Classifies a native downloader errorCode. Exported for callers that read
- * errorCodes themselves (e.g. from getExistingDownloadTasks()).
- */
-export function downloadErrorInfo(errorCode: number): DownloadQueueErrorInfo {
-  const isHttpStatus =
-    errorCode >= MIN_HTTP_STATUS && errorCode <= MAX_HTTP_STATUS;
-
-  return isHttpStatus
-    ? {
-        httpStatus: errorCode,
-        permanent: PERMANENT_HTTP_STATUSES.has(errorCode),
-      }
-    : { permanent: false };
+/** The HTTP status in a native downloader errorCode, if it holds one. */
+function httpStatusFromErrorCode(errorCode: number): number | undefined {
+  return errorCode >= MIN_HTTP_STATUS && errorCode <= MAX_HTTP_STATUS
+    ? errorCode
+    : undefined;
 }
 
 export interface DownloadQueueHandlers {
@@ -269,6 +274,8 @@ export default class DownloadQueue {
    * re-inited.
    */
   private permanentlyFailedIds = new Set<string>();
+  /** How many times in a row each spec's url has just answered 404. */
+  private notFoundFailures = new Map<string, number>();
   private errorTimer: NodeJS.Timeout | null = null;
   private netInfoUnsubscriber?: () => void;
   private netInfoFetchState?: () => Promise<DownloadQueueNetInfoState>;
@@ -496,6 +503,7 @@ export default class DownloadQueue {
     this.inited = false;
     this.erroredIds.clear();
     this.permanentlyFailedIds.clear();
+    this.notFoundFailures.clear();
     this.stopErrorTimer();
     if (this.netInfoUnsubscriber) {
       this.netInfoUnsubscriber();
@@ -591,6 +599,7 @@ export default class DownloadQueue {
     if (task) {
       await task.stop();
     }
+    this.notFoundFailures.delete(spec.id);
 
     // If it's a lazy delete, just update the spec but don't mess with files.
     if (deleteTime >= 0) {
@@ -953,14 +962,29 @@ export default class DownloadQueue {
     error: unknown,
     errorCode: number
   ) {
-    const info = downloadErrorInfo(errorCode);
+    const httpStatus = httpStatusFromErrorCode(errorCode);
+    const notFoundFailures =
+      httpStatus === HTTP_NOT_FOUND
+        ? (this.notFoundFailures.get(id) ?? 0) + 1
+        : 0;
+    const permanent =
+      httpStatus === HTTP_GONE ||
+      notFoundFailures >= NOT_FOUND_FAILURES_BEFORE_PERMANENT;
 
-    if (info.permanent) {
+    if (notFoundFailures > 0) {
+      this.notFoundFailures.set(id, notFoundFailures);
+    } else {
+      this.notFoundFailures.delete(id);
+    }
+    if (permanent) {
       this.permanentlyFailedIds.add(id);
     } else {
       this.erroredIds.add(id);
       this.ensureErrorTimerOn();
     }
+
+    const info: DownloadQueueErrorInfo =
+      httpStatus === undefined ? { permanent } : { httpStatus, permanent };
     this.handlers?.onError?.(url, error, info);
   }
 
@@ -980,6 +1004,7 @@ export default class DownloadQueue {
     }
 
     this.removeTask(task.id);
+    this.notFoundFailures.delete(spec.id);
     spec.finished = true;
     await this.kvfs.write(this.keyFromId(spec.id), spec);
     this.finishBackgroundEvent(task);
@@ -1155,6 +1180,9 @@ export default class DownloadQueue {
           break;
         case "FAILED":
         default:
+          // Defensive: downloader 4.5.6 neither revives tasks as FAILED nor
+          // copies errorCode onto revived tasks, so today this reports 0 (no
+          // status). It classifies a status if a future version passes one.
           this.recordFailure(
             spec.url,
             task.id,
