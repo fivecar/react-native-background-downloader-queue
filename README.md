@@ -42,7 +42,8 @@ import DownloadQueue from "react-native-background-downloader-queue";
 new DownloadQueue({
   onBegin: (url, bytes) => console.log("Download started", url, bytes),
   onDone: (url, localPath) => console.log("Download finished", url, localPath),
-  onError: (url, error) => console.log("Download error", url, error),
+  onError: (url, error, info) =>
+    console.log("Download error", url, error, info.permanent ? "(gone)" : ""),
   onProgress: (url, fraction, bytes, totalBytes) => console.log("Download progress", url, fraction, bytes, totalBytes)
 );
 
@@ -87,7 +88,7 @@ Here are the optional notification handlers you can pass to be informed of downl
 |`onProgress?: (url: string, fractionWritten: number, bytesWritten: number, totalBytes: number) => void` | Called at most every 1.5 seconds for any file while it's downloading. `fractionWritten` is between 0.0 and 1.0|
 |`onDone?: (url: string, localPath: string) => void`| Called when the download has completed successfully. `localPath` will be a file path. This is also called during `init()` for any files that were already downloaded in previous app sessions, giving you a complete picture of all available files.|
 |`onWillRemove?: (url: string) => Promise<void>`| Called before any url is removed from the queue. This is async because `removeUrl` (and also `setQueue`, when it needs to remove some urls) will block until you return from this, giving you the opportunity remove any dependencies on any downloaded local file before it's deleted.|
-|`onError?: (url: string, error: any) => void`| Called when there's been an issue downloading the file. Note that this is mostly for you to communicate something to the user, or to do other housekeeping; DownloadQueue will automatically re-attempt the download every minute (while the queue isn't paused) until it succeeds.|
+|`onError?: (url: string, error: any, info: DownloadQueueErrorInfo) => void`| Called when there's been an issue downloading the file. Note that this is mostly for you to communicate something to the user, or to do other housekeeping; DownloadQueue will automatically re-attempt the download every minute (while the queue isn't paused) until it succeeds. The exception is a url the server says is gone: HTTP 410, or HTTP 404 on two tries in a row (CDNs sometimes answer 404 briefly, so the first one is retried). `info.permanent` is then true, and DownloadQueue doesn't retry it until you remove and re-add the url, or on the next `init()`. `getStatus()` doesn't report this, so track it from `onError` if you need it. `info.httpStatus` is the HTTP status when the failure looks like an HTTP response; it's best effort, since on iOS a few file-system errors also use codes in 100-599. Other statuses (including 403, 408 and 429) are retried every minute as usual, with no backoff.|
 |`onAutoPauseChange?: (paused: boolean, networkType: string) => void`| Called each time the `activeNetworkTypes` gate closes (`paused` is true) or opens (`paused` is false), with the connection type that caused it. Each `init()` starts with the gate open, so within one `init()` calls alternate, starting with a close. `terminate()` doesn't report the gate reopening, so after a re-`init()` the first call may be another close. While the queue is active, a close stops its downloads and an open restarts them. Handy for logging how often your network policy kicks in. It's called even while you've paused the queue yourself with `pauseAll()` (the gate then leaves downloads alone), and may be called during `init()` if the gate starts closed, before `init()` resolves, so don't call the queue's methods from it then. It must not throw.|
 
 ### `async terminate(): Promise<void>`

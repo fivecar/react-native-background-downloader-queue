@@ -858,6 +858,35 @@ describe("DownloadQueue", () => {
       expect(handlers.onError).toHaveBeenCalledTimes(1);
     });
 
+    // Synthetic: downloader 4.5.6 never revives a task as FAILED with an HTTP
+    // errorCode, but recordFailure() would classify one if a future version did.
+    it("doesn't retry failed specs from previous launches whose url is gone", async () => {
+      const queue = new DownloadQueue();
+      const handlers: DownloadQueueHandlers = { onError: jest.fn() };
+
+      task.state = "FAILED";
+      task.errorCode = 410;
+      (getExistingDownloadTasks as jest.Mock).mockReturnValue([task]);
+
+      await kvfs.write("/mydomain/foo", {
+        id: "foo",
+        url: "http://foo.com/a.mp3",
+        path: `${RNFS.DocumentDirectoryPath}/DownloadQueue/mydomain/foo`,
+        createTime: Date.now() - 1000,
+      });
+      await queue.init({ domain: "mydomain", handlers });
+
+      expect(handlers.onError).toHaveBeenCalledWith(
+        "http://foo.com/a.mp3",
+        "unknown error while backgrounded",
+        { httpStatus: 410, permanent: true }
+      );
+      expect(jest.getTimerCount()).toEqual(0);
+      await queue.pauseAll();
+      await queue.resumeAll();
+      expect(createDownloadTask).not.toHaveBeenCalled();
+    });
+
     it("stops tasks from previous launches without specs if they're still going", async () => {
       const queue = new DownloadQueue();
 
@@ -2987,6 +3016,276 @@ describe("DownloadQueue", () => {
       await pausing;
       expect(jest.getTimerCount()).toBe(1);
 
+      await queue.terminate(); // Don't leave timers floating after this test
+    });
+
+    describe("when the server says the url is gone", () => {
+      it("reports HTTP 410 as permanent and doesn't retry it", async () => {
+        const handlers: DownloadQueueHandlers = { onError: jest.fn() };
+        const queue = new DownloadQueue();
+        const created = mockTaskPerDownload();
+
+        await queue.init({ domain: "mydomain", handlers });
+        await queue.addUrl("http://foo.com/a.mp3");
+        const [[errorer]] = (
+          created[0].error as jest.Mock<TaskWithHandlers, [ErrorHandler]>
+        ).mock.calls;
+
+        errorer({ error: "Gone", errorCode: 410 });
+
+        expect(handlers.onError).toHaveBeenCalledWith(
+          "http://foo.com/a.mp3",
+          { error: "Gone", errorCode: 410 },
+          { httpStatus: 410, permanent: true }
+        );
+        expect(jest.getTimerCount()).toBe(0);
+        // Resuming doesn't restart it.
+        await queue.pauseAll();
+        await queue.resumeAll();
+        expect(createDownloadTask).toHaveBeenCalledTimes(1);
+        expect(await queue.getStatus("http://foo.com/a.mp3")).toEqual(
+          expect.objectContaining({ complete: false })
+        );
+      });
+
+      it("doesn't restart a gone url when the network gate reopens", async () => {
+        const queue = new DownloadQueue();
+        const created = mockTaskPerDownload();
+        const typeState = (type: string) =>
+          ({
+            isConnected: type !== "none",
+            type: type as NetInfoStateType,
+          } as NetInfoState);
+
+        await queue.init({
+          domain: "mydomain",
+          activeNetworkTypes: ["wifi"],
+          netInfoAddEventListener: addEventListener,
+          netInfoFetchState: fetch,
+        });
+        await queue.addUrl("http://foo.com/a.mp3");
+        const [[errorer]] = (
+          created[0].error as jest.Mock<TaskWithHandlers, [ErrorHandler]>
+        ).mock.calls;
+
+        errorer({ error: "Gone", errorCode: 410 });
+        netInfoHandler(typeState("cellular"));
+        await flushPromises();
+        netInfoHandler(typeState("wifi"));
+        await flushPromises();
+
+        expect(createDownloadTask).toHaveBeenCalledTimes(1);
+      });
+
+      it("retries a 404 once, and gives up when it repeats", async () => {
+        const handlers: DownloadQueueHandlers = { onError: jest.fn() };
+        const queue = new DownloadQueue();
+        const created = mockTaskPerDownload();
+
+        await queue.init({ domain: "mydomain", handlers });
+        await queue.addUrl("http://foo.com/a.mp3");
+        const errorerOf = (index: number) =>
+          (created[index].error as jest.Mock<TaskWithHandlers, [ErrorHandler]>)
+            .mock.calls[0][0];
+
+        errorerOf(0)({ error: "Not Found", errorCode: 404 });
+        expect(handlers.onError).toHaveBeenLastCalledWith(
+          "http://foo.com/a.mp3",
+          { error: "Not Found", errorCode: 404 },
+          { httpStatus: 404, permanent: false }
+        );
+        await advanceThroughNextTimersAndPromises();
+        expect(createDownloadTask).toHaveBeenCalledTimes(2);
+
+        errorerOf(1)({ error: "Not Found", errorCode: 404 });
+        expect(handlers.onError).toHaveBeenLastCalledWith(
+          "http://foo.com/a.mp3",
+          { error: "Not Found", errorCode: 404 },
+          { httpStatus: 404, permanent: true }
+        );
+        expect(jest.getTimerCount()).toBe(0);
+        await queue.terminate();
+      });
+
+      it("counts only consecutive 404s", async () => {
+        const handlers: DownloadQueueHandlers = { onError: jest.fn() };
+        const queue = new DownloadQueue();
+        const created = mockTaskPerDownload();
+
+        await queue.init({ domain: "mydomain", handlers });
+        await queue.addUrl("http://foo.com/a.mp3");
+        const errorerOf = (index: number) =>
+          (created[index].error as jest.Mock<TaskWithHandlers, [ErrorHandler]>)
+            .mock.calls[0][0];
+
+        errorerOf(0)({ error: "Not Found", errorCode: 404 });
+        await advanceThroughNextTimersAndPromises();
+        errorerOf(1)({ error: "Unavailable", errorCode: 503 });
+        await advanceThroughNextTimersAndPromises();
+        errorerOf(2)({ error: "Not Found", errorCode: 404 });
+
+        expect(handlers.onError).toHaveBeenLastCalledWith(
+          "http://foo.com/a.mp3",
+          { error: "Not Found", errorCode: 404 },
+          { httpStatus: 404, permanent: false }
+        );
+        await queue.terminate();
+      });
+
+      it("forgets an earlier 404 after terminate() and init()", async () => {
+        const handlers: DownloadQueueHandlers = { onError: jest.fn() };
+        const queue = new DownloadQueue();
+        const created = mockTaskPerDownload();
+
+        await queue.init({ domain: "mydomain", handlers });
+        await queue.addUrl("http://foo.com/a.mp3");
+        const errorerOf = (index: number) =>
+          (created[index].error as jest.Mock<TaskWithHandlers, [ErrorHandler]>)
+            .mock.calls[0][0];
+
+        errorerOf(0)({ error: "Not Found", errorCode: 404 });
+        await queue.terminate();
+        await queue.init({ domain: "mydomain", handlers });
+        errorerOf(1)({ error: "Not Found", errorCode: 404 });
+
+        expect(handlers.onError).toHaveBeenLastCalledWith(
+          "http://foo.com/a.mp3",
+          { error: "Not Found", errorCode: 404 },
+          { httpStatus: 404, permanent: false }
+        );
+        await queue.terminate();
+      });
+
+      it("forgets an earlier 404 once the url is removed", async () => {
+        const handlers: DownloadQueueHandlers = { onError: jest.fn() };
+        const queue = new DownloadQueue();
+        const created = mockTaskPerDownload();
+
+        await queue.init({ domain: "mydomain", handlers });
+        await queue.addUrl("http://foo.com/a.mp3");
+        const errorerOf = (index: number) =>
+          (created[index].error as jest.Mock<TaskWithHandlers, [ErrorHandler]>)
+            .mock.calls[0][0];
+
+        errorerOf(0)({ error: "Not Found", errorCode: 404 });
+        await queue.removeUrl("http://foo.com/a.mp3", 0);
+        await queue.addUrl("http://foo.com/a.mp3");
+        errorerOf(1)({ error: "Not Found", errorCode: 404 });
+
+        expect(handlers.onError).toHaveBeenLastCalledWith(
+          "http://foo.com/a.mp3",
+          { error: "Not Found", errorCode: 404 },
+          { httpStatus: 404, permanent: false }
+        );
+        await queue.terminate();
+      });
+
+      it("tries again once the url is removed and re-added", async () => {
+        const queue = new DownloadQueue();
+        const created = mockTaskPerDownload();
+
+        await queue.init({ domain: "mydomain" });
+        await queue.addUrl("http://foo.com/a.mp3");
+        const [[errorer]] = (
+          created[0].error as jest.Mock<TaskWithHandlers, [ErrorHandler]>
+        ).mock.calls;
+
+        errorer({ error: "Gone", errorCode: 410 });
+        await queue.removeUrl("http://foo.com/a.mp3", 0);
+        await queue.addUrl("http://foo.com/a.mp3");
+
+        expect(createDownloadTask).toHaveBeenCalledTimes(2);
+      });
+
+      it("tries again on resume once the url is removed and re-added", async () => {
+        const queue = new DownloadQueue();
+        const created = mockTaskPerDownload();
+
+        await queue.init({ domain: "mydomain" });
+        await queue.addUrl("http://foo.com/a.mp3");
+        const [[errorer]] = (
+          created[0].error as jest.Mock<TaskWithHandlers, [ErrorHandler]>
+        ).mock.calls;
+
+        errorer({ error: "Gone", errorCode: 410 });
+        await queue.pauseAll();
+        await queue.removeUrl("http://foo.com/a.mp3", 0);
+        await queue.addUrl("http://foo.com/a.mp3");
+        await queue.resumeAll();
+
+        expect(createDownloadTask).toHaveBeenCalledTimes(2);
+      });
+
+      it("leaves a gone url alone when retrying another url", async () => {
+        const queue = new DownloadQueue();
+        const created = mockTaskPerDownload();
+
+        await queue.init({ domain: "mydomain" });
+        await queue.addUrl("http://foo.com/a.mp3");
+        await queue.addUrl("http://foo.com/b.mp3");
+        const [[errorA]] = (
+          created[0].error as jest.Mock<TaskWithHandlers, [ErrorHandler]>
+        ).mock.calls;
+        const [[errorB]] = (
+          created[1].error as jest.Mock<TaskWithHandlers, [ErrorHandler]>
+        ).mock.calls;
+
+        errorA({ error: "Gone", errorCode: 410 });
+        errorB({ error: "Unavailable", errorCode: 503 });
+        await advanceThroughNextTimersAndPromises();
+
+        expect(createDownloadTask).toHaveBeenCalledTimes(3);
+        expect(createDownloadTask).toHaveBeenLastCalledWith(
+          expect.objectContaining({ url: "http://foo.com/b.mp3" })
+        );
+        await queue.terminate();
+      });
+
+      it("tries again after terminate() and init()", async () => {
+        const queue = new DownloadQueue();
+        const created = mockTaskPerDownload();
+
+        await queue.init({ domain: "mydomain" });
+        await queue.addUrl("http://foo.com/a.mp3");
+        const [[errorer]] = (
+          created[0].error as jest.Mock<TaskWithHandlers, [ErrorHandler]>
+        ).mock.calls;
+
+        errorer({ error: "Gone", errorCode: 410 });
+        await queue.terminate();
+        await queue.init({ domain: "mydomain" });
+
+        expect(createDownloadTask).toHaveBeenCalledTimes(2);
+        await queue.terminate();
+      });
+    });
+
+    it.each([
+      ["a transient HTTP status", 429, { httpStatus: 429, permanent: false }],
+      ["a request timeout", 408, { httpStatus: 408, permanent: false }],
+      ["a non-HTTP failure", -1009, { permanent: false }],
+      // DownloadManager.ERROR_INSUFFICIENT_SPACE, above the HTTP range
+      ["an Android download error", 1006, { permanent: false }],
+    ])("retries %s", async (_name, errorCode, info) => {
+      const handlers: DownloadQueueHandlers = { onError: jest.fn() };
+      const queue = new DownloadQueue();
+      const created = mockTaskPerDownload();
+
+      await queue.init({ domain: "mydomain", handlers });
+      await queue.addUrl("http://foo.com/a.mp3");
+      const [[errorer]] = (
+        created[0].error as jest.Mock<TaskWithHandlers, [ErrorHandler]>
+      ).mock.calls;
+
+      errorer({ error: "oops", errorCode });
+      expect(handlers.onError).toHaveBeenCalledWith(
+        "http://foo.com/a.mp3",
+        { error: "oops", errorCode },
+        info
+      );
+
+      await advanceThroughNextTimersAndPromises();
+      expect(createDownloadTask).toHaveBeenCalledTimes(2);
       await queue.terminate(); // Don't leave timers floating after this test
     });
 
