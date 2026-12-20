@@ -3132,6 +3132,30 @@ describe("DownloadQueue", () => {
         await queue.terminate();
       });
 
+      it("forgets an earlier 404 after terminate() and init()", async () => {
+        const handlers: DownloadQueueHandlers = { onError: jest.fn() };
+        const queue = new DownloadQueue();
+        const created = mockTaskPerDownload();
+
+        await queue.init({ domain: "mydomain", handlers });
+        await queue.addUrl("http://foo.com/a.mp3");
+        const errorerOf = (index: number) =>
+          (created[index].error as jest.Mock<TaskWithHandlers, [ErrorHandler]>)
+            .mock.calls[0][0];
+
+        errorerOf(0)({ error: "Not Found", errorCode: 404 });
+        await queue.terminate();
+        await queue.init({ domain: "mydomain", handlers });
+        errorerOf(1)({ error: "Not Found", errorCode: 404 });
+
+        expect(handlers.onError).toHaveBeenLastCalledWith(
+          "http://foo.com/a.mp3",
+          { error: "Not Found", errorCode: 404 },
+          { httpStatus: 404, permanent: false }
+        );
+        await queue.terminate();
+      });
+
       it("forgets an earlier 404 once the url is removed", async () => {
         const handlers: DownloadQueueHandlers = { onError: jest.fn() };
         const queue = new DownloadQueue();
@@ -3211,7 +3235,7 @@ describe("DownloadQueue", () => {
         await advanceThroughNextTimersAndPromises();
 
         expect(createDownloadTask).toHaveBeenCalledTimes(3);
-        expect((createDownloadTask as jest.Mock).mock.calls[2][0]).toEqual(
+        expect(createDownloadTask).toHaveBeenLastCalledWith(
           expect.objectContaining({ url: "http://foo.com/b.mp3" })
         );
         await queue.terminate();
@@ -3240,6 +3264,8 @@ describe("DownloadQueue", () => {
       ["a transient HTTP status", 429, { httpStatus: 429, permanent: false }],
       ["a request timeout", 408, { httpStatus: 408, permanent: false }],
       ["a non-HTTP failure", -1009, { permanent: false }],
+      // DownloadManager.ERROR_INSUFFICIENT_SPACE, above the HTTP range
+      ["an Android download error", 1006, { permanent: false }],
     ])("retries %s", async (_name, errorCode, info) => {
       const handlers: DownloadQueueHandlers = { onError: jest.fn() };
       const queue = new DownloadQueue();

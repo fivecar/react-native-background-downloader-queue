@@ -274,7 +274,10 @@ export default class DownloadQueue {
    * re-inited.
    */
   private permanentlyFailedIds = new Set<string>();
-  /** How many times in a row each spec's url has just answered 404. */
+  /**
+   * How many times in a row each spec's url has just answered 404. Cleared on removeUrl(), done
+   * and terminate(), and by any other result; not in removeTask(), which every failure also calls.
+   */
   private notFoundFailures = new Map<string, number>();
   private errorTimer: NodeJS.Timeout | null = null;
   private netInfoUnsubscriber?: () => void;
