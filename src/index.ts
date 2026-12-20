@@ -39,6 +39,22 @@ interface Spec {
 const ERROR_RETRY_DELAY_MS = 60 * 1000;
 
 /**
+ * The native downloader reports a failed HTTP response's status as the task's
+ * errorCode (iOS: an NSURLErrorDomain error whose code is the status; Android:
+ * DownloadManager's COLUMN_REASON, or the resumable downloader's status).
+ * Other failures use codes outside this range: negative NSURLError codes on
+ * iOS, DownloadManager's 1000+ ERROR_* reasons on Android.
+ */
+const MIN_HTTP_STATUS = 100;
+const MAX_HTTP_STATUS = 599;
+
+/**
+ * HTTP statuses that mean the url itself is gone, so retrying it can't help.
+ * Everything else, including 408 and 429, is treated as transient.
+ */
+const PERMANENT_HTTP_STATUSES: ReadonlySet<number> = new Set([404, 410]);
+
+/**
  * What reviveTask() does with a task the OS still had from a previous launch.
  */
 enum Revival {
@@ -92,6 +108,36 @@ export interface DownloadQueueStatus {
   complete: boolean;
 }
 
+/**
+ * Details about a failed download, passed to `onError`.
+ */
+export interface DownloadQueueErrorInfo {
+  /** The HTTP status of the failed response, if the failure was one. */
+  httpStatus?: number;
+  /**
+   * True if retrying can't help, because the server says the url is gone (HTTP
+   * 404 or 410). DownloadQueue doesn't retry these. It tries again only when
+   * the url is removed and added back, or on the next init().
+   */
+  permanent: boolean;
+}
+
+/**
+ * Classifies a native downloader errorCode. Exported for callers that read
+ * errorCodes themselves (e.g. from getExistingDownloadTasks()).
+ */
+export function downloadErrorInfo(errorCode: number): DownloadQueueErrorInfo {
+  const isHttpStatus =
+    errorCode >= MIN_HTTP_STATUS && errorCode <= MAX_HTTP_STATUS;
+
+  return isHttpStatus
+    ? {
+        httpStatus: errorCode,
+        permanent: PERMANENT_HTTP_STATUSES.has(errorCode),
+      }
+    : { permanent: false };
+}
+
 export interface DownloadQueueHandlers {
   onBegin?: (url: string, totalBytes: number) => void;
   /**
@@ -112,7 +158,11 @@ export interface DownloadQueueHandlers {
    * it's deleted.
    */
   onWillRemove?: (url: string) => Promise<void>;
-  onError?: (url: string, error: any) => void;
+  /**
+   * Called when a download fails. Unless `info.permanent`, DownloadQueue
+   * retries it every minute while the queue is active.
+   */
+  onError?: (url: string, error: any, info: DownloadQueueErrorInfo) => void;
   /**
    * Called each time the `activeNetworkTypes` gate closes (`paused` true) or
    * opens (`paused` false), with the connection type that caused it. Each
@@ -211,7 +261,14 @@ export default class DownloadQueue {
   private handlers?: DownloadQueueHandlers = undefined;
   private active = true;
   private urlToPath?: (url: string) => string = undefined;
+  /** Specs waiting for the retry timer to restart them. */
   private erroredIds = new Set<string>();
+  /**
+   * Specs whose url is gone (see DownloadQueueErrorInfo.permanent). Nothing
+   * restarts them until they're removed (see removeTask()) or the queue is
+   * re-inited.
+   */
+  private permanentlyFailedIds = new Set<string>();
   private errorTimer: NodeJS.Timeout | null = null;
   private netInfoUnsubscriber?: () => void;
   private netInfoFetchState?: () => Promise<DownloadQueueNetInfoState>;
@@ -438,6 +495,7 @@ export default class DownloadQueue {
     this.urlToPath = undefined;
     this.inited = false;
     this.erroredIds.clear();
+    this.permanentlyFailedIds.clear();
     this.stopErrorTimer();
     if (this.netInfoUnsubscriber) {
       this.netInfoUnsubscriber();
@@ -743,6 +801,7 @@ export default class DownloadQueue {
     }
 
     this.erroredIds.delete(id);
+    this.permanentlyFailedIds.delete(id);
     if (this.erroredIds.size === 0) {
       this.stopErrorTimer();
     }
@@ -789,13 +848,14 @@ export default class DownloadQueue {
    * A pending spec is one that still needs downloading but has no task: either
    * it hasn't started because the queue is inactive, or its task was stopped by
    * pauseAllInternal(). Errored specs are excluded, since the retry timer owns
-   * restarting them.
+   * restarting them, as are permanently failed ones, which nothing restarts.
    */
   private isPending(spec: Spec): boolean {
     return (
       !spec.finished &&
       spec.createTime > 0 &&
       !this.erroredIds.has(spec.id) &&
+      !this.permanentlyFailedIds.has(spec.id) &&
       !this.tasks.some(task => task.id === spec.id)
     );
   }
@@ -878,12 +938,30 @@ export default class DownloadQueue {
           return;
         }
         this.removeTask(task.id);
-        this.handlers?.onError?.(url, error);
-
-        this.erroredIds.add(task.id);
-        this.ensureErrorTimerOn();
+        this.recordFailure(url, task.id, error, error.errorCode);
       });
     this.tasks.push(task);
+  }
+
+  /**
+   * Hands a failed download to the retry timer, unless its url is gone, then
+   * tells the client. State is settled first, so the client sees it.
+   */
+  private recordFailure(
+    url: string,
+    id: string,
+    error: unknown,
+    errorCode: number
+  ) {
+    const info = downloadErrorInfo(errorCode);
+
+    if (info.permanent) {
+      this.permanentlyFailedIds.add(id);
+    } else {
+      this.erroredIds.add(id);
+      this.ensureErrorTimerOn();
+    }
+    this.handlers?.onError?.(url, error, info);
   }
 
   private async doDone(url: string, task: DownloadTask) {
@@ -1077,12 +1155,12 @@ export default class DownloadQueue {
           break;
         case "FAILED":
         default:
-          this.handlers?.onError?.(
+          this.recordFailure(
             spec.url,
-            "unknown error while backgrounded"
+            task.id,
+            "unknown error while backgrounded",
+            task.errorCode
           );
-          this.erroredIds.add(task.id);
-          this.ensureErrorTimerOn();
           revival = Revival.Discard;
           break;
       }
