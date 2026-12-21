@@ -2,6 +2,7 @@ import {
   completeHandler,
   createDownloadTask,
   DownloadTask,
+  ErrorHandlerParams,
   getExistingDownloadTasks,
 } from "@fivecar/react-native-background-downloader";
 import AsyncStorage from "@react-native-async-storage/async-storage";
@@ -942,17 +943,41 @@ export default class DownloadQueue {
         this.handlers?.onProgress?.(url, fraction, bytesDownloaded, bytesTotal);
       })
       // eslint-disable-next-line @typescript-eslint/no-misused-promises
-      .done(async () => await this.doDone(url, task))
-      .error(error => {
-        // See note in begin() above. A stale error mustn't mark a removed url
-        // as errored, or a stopped one that's pending a restart.
-        if (!this.isCurrentTask(task)) {
-          return;
-        }
-        this.removeTask(task.id);
-        this.recordFailure(url, task.id, error, error.errorCode);
-      });
+      .done(() =>
+        this.handleBackgroundEvent(task, () => this.doDone(url, task))
+      )
+      // eslint-disable-next-line @typescript-eslint/no-misused-promises
+      .error(error =>
+        this.handleBackgroundEvent(task, () => this.doError(url, task, error))
+      );
     this.tasks.push(task);
+  }
+
+  /**
+   * Done and error are the events that end a task, and either can be what
+   * woke the app for a background session on iOS. However handling goes,
+   * stale events and failures included, iOS must then be told the event was
+   * handled, so it can suspend the app again.
+   */
+  private async handleBackgroundEvent(
+    task: DownloadTask,
+    handle: () => void | Promise<void>
+  ) {
+    try {
+      await handle();
+    } finally {
+      this.finishBackgroundEvent(task);
+    }
+  }
+
+  private doError(url: string, task: DownloadTask, error: ErrorHandlerParams) {
+    // See note in begin() above. A stale error mustn't mark a removed url as
+    // errored, or a stopped one that's pending a restart.
+    if (!this.isCurrentTask(task)) {
+      return;
+    }
+    this.removeTask(task.id);
+    this.recordFailure(url, task.id, error, error.errorCode);
   }
 
   /**
@@ -1002,7 +1027,6 @@ export default class DownloadQueue {
       // downloader telling us it's completed the download of a spec we've
       // never heard about. But we're being extra careful here not to crash the
       // client app if this ever happens.
-      this.finishBackgroundEvent(task);
       return;
     }
 
@@ -1010,7 +1034,6 @@ export default class DownloadQueue {
     this.notFoundFailures.delete(spec.id);
     spec.finished = true;
     await this.kvfs.write(this.keyFromId(spec.id), spec);
-    this.finishBackgroundEvent(task);
 
     // Only notify the client once everything has completed successfully and
     // our internal state is consistent.
@@ -1019,7 +1042,7 @@ export default class DownloadQueue {
 
   /**
    * Tells iOS we've handled a background session event, so it can suspend the
-   * app again. We do this even for events we ignore, since they were handled.
+   * app again. Only handleBackgroundEvent() should call this.
    */
   private finishBackgroundEvent(task: DownloadTask) {
     if (Platform.OS === "ios") {

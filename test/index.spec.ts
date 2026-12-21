@@ -3,8 +3,10 @@ import {
   completeHandler,
   createDownloadTask,
   DoneHandler,
+  DoneHandlerParams,
   DownloadTask,
   ErrorHandler,
+  ErrorHandlerParams,
   getExistingDownloadTasks,
   ProgressHandler,
 } from "@fivecar/react-native-background-downloader";
@@ -177,6 +179,22 @@ function mockTaskPerDownload(): TaskWithHandlers[] {
     }
   );
   return created;
+}
+
+// The queue's done and error handlers return a promise of their work, though
+// the downloader types every handler as returning void. Tests await it.
+type QueueHandler<H extends (params: never) => void> = Parameters<H>[0] extends
+  | DoneHandlerParams
+  | ErrorHandlerParams
+  ? (...params: Parameters<H>) => Promise<void>
+  : H;
+
+// The handler a task was given for one of its callbacks.
+function handlerOf<H extends (params: never) => void>(
+  fn: unknown
+): QueueHandler<H> {
+  return (fn as jest.Mock<TaskWithHandlers, [QueueHandler<H>]>).mock
+    .calls[0][0];
 }
 
 const SPEC_FOO = {
@@ -3597,22 +3615,18 @@ describe("DownloadQueue", () => {
 
       expect(created).toHaveLength(2);
       expect(newTask.id).toBe(oldTask.id);
-      // The handler a task was given for one of its callbacks.
-      const handlerOf = <T>(fn: unknown) =>
-        (fn as jest.Mock<TaskWithHandlers, [T]>).mock.calls[0][0];
 
       handlerOf<BeginHandler>(oldTask.begin)({ expectedBytes: 1, headers: {} });
       handlerOf<ProgressHandler>(oldTask.progress)({
         bytesDownloaded: 1,
         bytesTotal: 2,
       });
-      // eslint-disable-next-line @typescript-eslint/await-thenable
       await handlerOf<DoneHandler>(oldTask.done)({
         location: "whatever",
         bytesDownloaded: 2,
         bytesTotal: 2,
       });
-      handlerOf<ErrorHandler>(oldTask.error)({
+      await handlerOf<ErrorHandler>(oldTask.error)({
         error: "stopped",
         errorCode: -999,
       });
@@ -3621,8 +3635,8 @@ describe("DownloadQueue", () => {
       expect(handlers.onProgress).not.toHaveBeenCalled();
       expect(handlers.onDone).not.toHaveBeenCalled();
       expect(handlers.onError).not.toHaveBeenCalled();
-      // The stale done is still acknowledged to iOS.
-      expect(completeHandler).toHaveBeenCalledTimes(1);
+      // The stale done and error are still acknowledged to iOS.
+      expect(completeHandler).toHaveBeenCalledTimes(2);
       expect(await queue.getQueueStatus()).toEqual([
         expect.objectContaining({
           url: "http://foo.com/a.mp3",
@@ -3631,7 +3645,6 @@ describe("DownloadQueue", () => {
       ]);
 
       // The new task is still tracked, so its own done finishes the url once.
-      // eslint-disable-next-line @typescript-eslint/await-thenable
       await handlerOf<DoneHandler>(newTask.done)({
         location: "whatever",
         bytesDownloaded: 2,
@@ -3850,6 +3863,128 @@ describe("DownloadQueue", () => {
 
       expect(handlers.onBegin).toHaveBeenCalledTimes(1);
       expect(handlers.onProgress).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  describe("Finishing iOS background events", () => {
+    const DONE_EVENT = {
+      location: "whatever",
+      bytesDownloaded: 8675309,
+      bytesTotal: 8675309,
+    };
+    const SERVER_ERROR_EVENT = {
+      error: "Internal Server Error",
+      errorCode: 500,
+    };
+
+    afterEach(() => {
+      Platform.OS = "ios";
+    });
+
+    it("finishes the event when a download errors", async () => {
+      const handlers: DownloadQueueHandlers = { onError: jest.fn() };
+      const queue = new DownloadQueue();
+      const created = mockTaskPerDownload();
+
+      await queue.init({ domain: "mydomain", handlers });
+      await queue.addUrl("http://foo.com/a.mp3");
+      await handlerOf<ErrorHandler>(created[0].error)(SERVER_ERROR_EVENT);
+
+      expect(handlers.onError).toHaveBeenCalledTimes(1);
+      expect(completeHandler).toHaveBeenCalledTimes(1);
+      expect(completeHandler).toHaveBeenCalledWith(created[0].id);
+    });
+
+    it("finishes the event when a download finishes", async () => {
+      const handlers: DownloadQueueHandlers = { onDone: jest.fn() };
+      const queue = new DownloadQueue();
+      const created = mockTaskPerDownload();
+
+      await queue.init({ domain: "mydomain", handlers });
+      await queue.addUrl("http://foo.com/a.mp3");
+      await handlerOf<DoneHandler>(created[0].done)(DONE_EVENT);
+
+      expect(handlers.onDone).toHaveBeenCalledTimes(1);
+      expect(completeHandler).toHaveBeenCalledTimes(1);
+      expect(completeHandler).toHaveBeenCalledWith(created[0].id);
+    });
+
+    it("finishes the event for an error from a removed download", async () => {
+      const handlers: DownloadQueueHandlers = { onError: jest.fn() };
+      const queue = new DownloadQueue();
+      const created = mockTaskPerDownload();
+
+      await queue.init({ domain: "mydomain", handlers });
+      await queue.addUrl("http://foo.com/a.mp3");
+      await queue.removeUrl("http://foo.com/a.mp3");
+      await handlerOf<ErrorHandler>(created[0].error)({
+        error: "cancelled",
+        errorCode: -999,
+      });
+
+      expect(handlers.onError).not.toHaveBeenCalled();
+      expect(completeHandler).toHaveBeenCalledTimes(1);
+      expect(completeHandler).toHaveBeenCalledWith(created[0].id);
+    });
+
+    it("finishes the event even when the error handler throws", async () => {
+      const handlerFailure = new Error("client bug");
+      const handlers: DownloadQueueHandlers = {
+        onError: jest.fn(() => {
+          throw handlerFailure;
+        }),
+      };
+      const queue = new DownloadQueue();
+      const created = mockTaskPerDownload();
+
+      await queue.init({ domain: "mydomain", handlers });
+      await queue.addUrl("http://foo.com/a.mp3");
+
+      await expect(
+        handlerOf<ErrorHandler>(created[0].error)(SERVER_ERROR_EVENT)
+      ).rejects.toBe(handlerFailure);
+      expect(completeHandler).toHaveBeenCalledTimes(1);
+    });
+
+    it("finishes the event even when saving a finished download fails", async () => {
+      const writeFailure = new Error("disk full");
+      const handlers: DownloadQueueHandlers = { onDone: jest.fn() };
+      const queue = new DownloadQueue();
+      const created = mockTaskPerDownload();
+
+      await queue.init({ domain: "mydomain", handlers });
+      await queue.addUrl("http://foo.com/a.mp3");
+      const write = jest
+        .spyOn(KVFS.prototype, "write")
+        .mockRejectedValueOnce(writeFailure);
+
+      await expect(
+        handlerOf<DoneHandler>(created[0].done)(DONE_EVENT)
+      ).rejects.toBe(writeFailure);
+      expect(handlers.onDone).not.toHaveBeenCalled();
+      expect(completeHandler).toHaveBeenCalledTimes(1);
+      write.mockRestore();
+    });
+
+    it("leaves background events alone on Android", async () => {
+      Platform.OS = "android";
+      const handlers: DownloadQueueHandlers = {
+        onDone: jest.fn(),
+        onError: jest.fn(),
+      };
+      const queue = new DownloadQueue();
+      const created = mockTaskPerDownload();
+
+      await queue.init({ domain: "mydomain", handlers });
+      await queue.addUrl("http://foo.com/a.mp3");
+      await queue.addUrl("http://foo.com/b.mp3");
+      const [finishing, failing] = created;
+      await handlerOf<DoneHandler>(finishing.done)(DONE_EVENT);
+      await handlerOf<ErrorHandler>(failing.error)(SERVER_ERROR_EVENT);
+
+      expect(handlers.onDone).toHaveBeenCalledTimes(1);
+      expect(handlers.onError).toHaveBeenCalledTimes(1);
+      expect(completeHandler).not.toHaveBeenCalled();
     });
   });
 });
