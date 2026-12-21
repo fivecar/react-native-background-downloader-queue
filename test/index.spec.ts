@@ -3612,7 +3612,8 @@ describe("DownloadQueue", () => {
         bytesDownloaded: 2,
         bytesTotal: 2,
       });
-      handlerOf<ErrorHandler>(oldTask.error)({
+      // eslint-disable-next-line @typescript-eslint/await-thenable
+      await handlerOf<ErrorHandler>(oldTask.error)({
         error: "stopped",
         errorCode: -999,
       });
@@ -3621,8 +3622,8 @@ describe("DownloadQueue", () => {
       expect(handlers.onProgress).not.toHaveBeenCalled();
       expect(handlers.onDone).not.toHaveBeenCalled();
       expect(handlers.onError).not.toHaveBeenCalled();
-      // The stale done is still acknowledged to iOS.
-      expect(completeHandler).toHaveBeenCalledTimes(1);
+      // The stale done and error are still acknowledged to iOS.
+      expect(completeHandler).toHaveBeenCalledTimes(2);
       expect(await queue.getQueueStatus()).toEqual([
         expect.objectContaining({
           url: "http://foo.com/a.mp3",
@@ -3850,6 +3851,131 @@ describe("DownloadQueue", () => {
 
       expect(handlers.onBegin).toHaveBeenCalledTimes(1);
       expect(handlers.onProgress).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  describe("Finishing iOS background events", () => {
+    // The handler a task was given for its done or error callback.
+    function doneHandlerOf(created: TaskWithHandlers): DoneHandler {
+      return (created.done as jest.Mock<TaskWithHandlers, [DoneHandler]>).mock
+        .calls[0][0];
+    }
+    function errorHandlerOf(created: TaskWithHandlers): ErrorHandler {
+      return (created.error as jest.Mock<TaskWithHandlers, [ErrorHandler]>).mock
+        .calls[0][0];
+    }
+    const DONE_EVENT = {
+      location: "whatever",
+      bytesDownloaded: 8675309,
+      bytesTotal: 8675309,
+    };
+    const SERVER_ERROR_EVENT = {
+      error: "Internal Server Error",
+      errorCode: 500,
+    };
+
+    afterEach(() => {
+      Platform.OS = "ios";
+    });
+
+    it("finishes the event when a download errors", async () => {
+      const handlers: DownloadQueueHandlers = { onError: jest.fn() };
+      const queue = new DownloadQueue();
+      const created = mockTaskPerDownload();
+
+      await queue.init({ domain: "mydomain", handlers });
+      await queue.addUrl("http://foo.com/a.mp3");
+      // eslint-disable-next-line @typescript-eslint/await-thenable
+      await errorHandlerOf(created[0])(SERVER_ERROR_EVENT);
+
+      expect(handlers.onError).toHaveBeenCalledTimes(1);
+      expect(completeHandler).toHaveBeenCalledTimes(1);
+      expect(completeHandler).toHaveBeenCalledWith(created[0].id);
+    });
+
+    it("finishes the event when a download finishes", async () => {
+      const handlers: DownloadQueueHandlers = { onDone: jest.fn() };
+      const queue = new DownloadQueue();
+      const created = mockTaskPerDownload();
+
+      await queue.init({ domain: "mydomain", handlers });
+      await queue.addUrl("http://foo.com/a.mp3");
+      // eslint-disable-next-line @typescript-eslint/await-thenable
+      await doneHandlerOf(created[0])(DONE_EVENT);
+
+      expect(handlers.onDone).toHaveBeenCalledTimes(1);
+      expect(completeHandler).toHaveBeenCalledTimes(1);
+      expect(completeHandler).toHaveBeenCalledWith(created[0].id);
+    });
+
+    it("finishes the event for an error from a removed download", async () => {
+      const handlers: DownloadQueueHandlers = { onError: jest.fn() };
+      const queue = new DownloadQueue();
+      const created = mockTaskPerDownload();
+
+      await queue.init({ domain: "mydomain", handlers });
+      await queue.addUrl("http://foo.com/a.mp3");
+      await queue.removeUrl("http://foo.com/a.mp3");
+      // eslint-disable-next-line @typescript-eslint/await-thenable
+      await errorHandlerOf(created[0])({ error: "cancelled", errorCode: -999 });
+
+      expect(handlers.onError).not.toHaveBeenCalled();
+      expect(completeHandler).toHaveBeenCalledTimes(1);
+      expect(completeHandler).toHaveBeenCalledWith(created[0].id);
+    });
+
+    it("finishes the event even when the error handler throws", async () => {
+      const handlerFailure = new Error("client bug");
+      const handlers: DownloadQueueHandlers = {
+        onError: jest.fn(() => {
+          throw handlerFailure;
+        }),
+      };
+      const queue = new DownloadQueue();
+      const created = mockTaskPerDownload();
+
+      await queue.init({ domain: "mydomain", handlers });
+      await queue.addUrl("http://foo.com/a.mp3");
+
+      await expect(errorHandlerOf(created[0])(SERVER_ERROR_EVENT)).rejects.toBe(
+        handlerFailure
+      );
+      expect(completeHandler).toHaveBeenCalledTimes(1);
+    });
+
+    it("finishes the event even when saving a finished download fails", async () => {
+      const writeFailure = new Error("disk full");
+      const handlers: DownloadQueueHandlers = { onDone: jest.fn() };
+      const queue = new DownloadQueue();
+      const created = mockTaskPerDownload();
+
+      await queue.init({ domain: "mydomain", handlers });
+      await queue.addUrl("http://foo.com/a.mp3");
+      const write = jest
+        .spyOn(KVFS.prototype, "write")
+        .mockRejectedValueOnce(writeFailure);
+
+      await expect(doneHandlerOf(created[0])(DONE_EVENT)).rejects.toBe(
+        writeFailure
+      );
+      expect(handlers.onDone).not.toHaveBeenCalled();
+      expect(completeHandler).toHaveBeenCalledTimes(1);
+      write.mockRestore();
+    });
+
+    it("leaves background events alone on Android", async () => {
+      Platform.OS = "android";
+      const handlers: DownloadQueueHandlers = { onError: jest.fn() };
+      const queue = new DownloadQueue();
+      const created = mockTaskPerDownload();
+
+      await queue.init({ domain: "mydomain", handlers });
+      await queue.addUrl("http://foo.com/a.mp3");
+      // eslint-disable-next-line @typescript-eslint/await-thenable
+      await errorHandlerOf(created[0])(SERVER_ERROR_EVENT);
+
+      expect(handlers.onError).toHaveBeenCalledTimes(1);
+      expect(completeHandler).not.toHaveBeenCalled();
     });
   });
 });
