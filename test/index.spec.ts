@@ -2957,6 +2957,35 @@ describe("DownloadQueue", () => {
       expect(created[2].metadata).toEqual(UNMETERED_ONLY.metadata);
     });
 
+    it("waits for the old download to stop before starting the new one", async () => {
+      const created = mockTasksWithMetadata();
+      const queue = await initQueue([]);
+
+      await queue.addUrl(SPEC_FOO.url);
+      let finishStop: () => void = () => undefined;
+      (created[0].stop as jest.Mock).mockReturnValue(
+        new Promise<void>(resolve => (finishStop = resolve))
+      );
+      const change = queue.setActiveNetworkTypes(WIFI_ONLY);
+      await flushPromises();
+      expect(created).toHaveLength(1);
+
+      finishStop();
+      await change;
+      expect(created).toHaveLength(2);
+    });
+
+    it("applies the rule even if the network state can't be fetched", async () => {
+      const created = mockTasksWithMetadata();
+      const queue = await initQueue([]);
+
+      await queue.addUrl(SPEC_FOO.url);
+      (fetch as jest.Mock).mockRejectedValueOnce(new Error("unavailable"));
+      await expect(queue.setActiveNetworkTypes(WIFI_ONLY)).rejects.toThrow();
+
+      expect(created[1].metadata).toEqual(UNMETERED_ONLY.metadata);
+    });
+
     it("leaves running downloads alone when only other types change", async () => {
       const created = mockTasksWithMetadata();
       const queue = await initQueue(WIFI_ONLY);

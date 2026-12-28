@@ -230,9 +230,10 @@ export interface DownloadQueueOptions {
    * "ethernet" | "wimax" | "vpn" | "other" | "mixed".
    *
    * Android runs downloads even while your app doesn't, so if the list leaves
-   * out "cellular", they're also restricted to unmetered networks there. That
-   * includes Wi-Fi: on one that Android considers metered (e.g. a phone's
-   * hotspot), downloads wait for another network. Downloads from an earlier
+   * out "cellular", they're also restricted to unmetered networks there. On a
+   * network that Android considers metered, even of a type you listed (e.g. a
+   * phone's hotspot, or Bluetooth tethering), they wait for another one, with
+   * no event to tell you. Downloads from an earlier
    * session that ran under the other rule are stopped and start over, so pass
    * your user's current setting here rather than changing it after init().
    */
@@ -973,10 +974,11 @@ export default class DownloadQueue {
       );
     }
     this.activeNetworkTypes = types;
+    // First, since it has to happen even if fetching the network state fails
+    await this.restartTasksWithOldNetworkRule();
 
     const state = await this.netInfoFetchState();
     await this.onNetInfoChanged(state);
-    await this.restartTasksWithOldNetworkRule();
   }
 
   private addTask(url: string, task: DownloadTask) {
