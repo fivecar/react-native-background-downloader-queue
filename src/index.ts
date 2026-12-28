@@ -65,6 +65,15 @@ const HTTP_NOT_FOUND = 404;
 /** Consecutive 404s, one per retry, after which a url counts as gone. */
 const NOT_FOUND_FAILURES_BEFORE_PERMANENT = 2;
 
+/** The NetInfoStateType for mobile data. */
+const CELLULAR_NETWORK_TYPE = "cellular";
+
+/**
+ * Marks a native task that was started for unmetered networks only. The native
+ * downloader keeps it with the task, so we can tell after a relaunch.
+ */
+const UNMETERED_ONLY_METADATA = { unmeteredOnly: true };
+
 /**
  * What reviveTask() does with a task the OS still had from a previous launch.
  */
@@ -219,6 +228,11 @@ export interface DownloadQueueOptions {
    * cell data charges. As of @react-native-community/netinfo@9.3.7, valid
    * values are "unknown" | "none" | "wifi" | "cellular" | "bluetooth" |
    * "ethernet" | "wimax" | "vpn" | "other" | "mixed".
+   *
+   * Android runs downloads even while your app doesn't, so if the list leaves
+   * out "cellular", they're also restricted to unmetered networks there. That
+   * includes Wi-Fi: on one that Android considers metered (e.g. a phone's
+   * hotspot), downloads wait for another network.
    */
   activeNetworkTypes?: string[];
   /**
@@ -839,10 +853,50 @@ export default class DownloadQueue {
       id: spec.id,
       url: spec.url,
       destination: spec.path,
+      ...(this.requiresUnmetered() && {
+        isAllowedOverMetered: false,
+        metadata: UNMETERED_ONLY_METADATA,
+      }),
     });
 
     this.addTask(spec.url, task);
     task.start();
+  }
+
+  /**
+   * Whether downloads have to stay off metered networks. Our own gate (see
+   * onNetInfoChanged()) needs JavaScript, but Android carries on with downloads
+   * after the app is gone, on whatever network comes next. So there the native
+   * downloader has to know the rule as well.
+   */
+  private requiresUnmetered(): boolean {
+    return (
+      Platform.OS === "android" &&
+      this.activeNetworkTypes.length > 0 &&
+      !this.activeNetworkTypes.includes(CELLULAR_NETWORK_TYPE)
+    );
+  }
+
+  /**
+   * Whether a native task was started under the network rule that applies now.
+   * The rule of a native task can't be changed, so one that doesn't follow it
+   * has to be restarted.
+   */
+  private followsNetworkRule(task: DownloadTask): boolean {
+    return Boolean(task.metadata?.unmeteredOnly) === this.requiresUnmetered();
+  }
+
+  private async restartTasksWithOldNetworkRule() {
+    const oldTasks = this.tasks.filter(task => !this.followsNetworkRule(task));
+
+    if (oldTasks.length === 0) {
+      return;
+    }
+    this.tasks = this.tasks.filter(task => !oldTasks.includes(task));
+    await Promise.all(oldTasks.map(task => task.stop()));
+    if (this.active) {
+      this.startPendingSpecs();
+    }
   }
 
   /**
@@ -895,6 +949,8 @@ export default class DownloadQueue {
    * @param types The network types to allow downloads on. These should come
    * from `NetInfo.NetInfoStateType`, e.g. `["wifi", "cellular"]`. If you pass
    * an empty array, downloads will happen under all network connection types.
+   * On Android, adding or removing "cellular" restarts running downloads from
+   * the beginning (see `activeNetworkTypes` in DownloadQueueOptions).
    */
   async setActiveNetworkTypes(types: string[]): Promise<void> {
     this.verifyInitialized();
@@ -910,6 +966,7 @@ export default class DownloadQueue {
     if (this.netInfoFetchState) {
       const state = await this.netInfoFetchState();
       await this.onNetInfoChanged(state);
+      await this.restartTasksWithOldNetworkRule();
     } else {
       throw new Error(
         "Can't `setActiveNetworkType` without having init'd with `netInfoFetchState`"
@@ -1174,6 +1231,10 @@ export default class DownloadQueue {
 
       switch (task.state) {
         case "DOWNLOADING":
+          if (!this.followsNetworkRule(task)) {
+            revival = Revival.Restart;
+            break;
+          }
           if (this.wouldAutoPause) {
             // The current network forbids downloads, so don't keep it running.
             // A boot-time startActive === false alone doesn't restart it: that
@@ -1186,6 +1247,10 @@ export default class DownloadQueue {
           this.handlers?.onBegin?.(spec.url, task.bytesTotal);
           break;
         case "PAUSED":
+          if (!this.followsNetworkRule(task)) {
+            revival = Revival.Restart;
+            break;
+          }
           this.handlers?.onBegin?.(spec.url, task.bytesTotal);
           break;
         case "DONE":

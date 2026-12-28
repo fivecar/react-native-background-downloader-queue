@@ -2833,6 +2833,191 @@ describe("DownloadQueue", () => {
     });
   });
 
+  describe("Network rule for native tasks", () => {
+    const WIFI_ONLY = ["wifi", "ethernet"];
+    const UNMETERED_ONLY = {
+      isAllowedOverMetered: false,
+      metadata: { unmeteredOnly: true },
+    };
+
+    // Like mockTaskPerDownload(), with each task keeping its metadata, as the
+    // real downloader does.
+    function mockTasksWithMetadata() {
+      const created: TaskWithHandlers[] = [];
+
+      (createDownloadTask as jest.Mock).mockImplementation(
+        ({ id, metadata = {} }: { id: string; metadata?: object }) => {
+          const newTask = Object.assign(createBasicTask(), {
+            id,
+            state: "DOWNLOADING",
+            metadata,
+          });
+
+          created.push(newTask);
+          return newTask;
+        }
+      );
+      return created;
+    }
+
+    function existingTask(state: string, metadata: object) {
+      return Object.assign(createBasicTask(), {
+        id: SPEC_FOO.id,
+        state,
+        metadata,
+      });
+    }
+
+    async function initQueue(activeNetworkTypes: string[]) {
+      const queue = new DownloadQueue();
+
+      (fetch as jest.Mock).mockResolvedValue({ type: "wifi" });
+      await queue.init({
+        domain: "mydomain",
+        activeNetworkTypes,
+        netInfoAddEventListener: addEventListener,
+        netInfoFetchState: fetch,
+      });
+      return queue;
+    }
+
+    beforeEach(() => {
+      Platform.OS = "android";
+    });
+
+    afterEach(() => {
+      Platform.OS = "ios";
+    });
+
+    it("keeps downloads off metered networks when cellular isn't allowed", async () => {
+      const queue = await initQueue(WIFI_ONLY);
+
+      await queue.addUrl(SPEC_FOO.url);
+
+      expect(createDownloadTask).toHaveBeenCalledTimes(1);
+      expect(createDownloadTask).toHaveBeenCalledWith(
+        expect.objectContaining(UNMETERED_ONLY)
+      );
+    });
+
+    it.each([
+      ["no network types are given", "android", []],
+      ["cellular is allowed", "android", [...WIFI_ONLY, "cellular"]],
+      ["on iOS", "ios", WIFI_ONLY],
+    ] as const)("passes no rule when %s", async (_, os, types) => {
+      Platform.OS = os;
+      const queue = await initQueue([...types]);
+
+      await queue.addUrl(SPEC_FOO.url);
+
+      expect(
+        Object.keys((createDownloadTask as jest.Mock).mock.calls[0][0]).sort()
+      ).toEqual(["destination", "id", "url"]);
+    });
+
+    it.each([
+      ["forbidden", [], WIFI_ONLY, UNMETERED_ONLY],
+      ["allowed", WIFI_ONLY, [], {}],
+    ])(
+      "restarts running downloads when cellular becomes %s",
+      async (_, before, after, rule) => {
+        const created = mockTasksWithMetadata();
+        const queue = await initQueue(before);
+
+        await queue.addUrl(SPEC_FOO.url);
+        await queue.setActiveNetworkTypes(after);
+
+        expect(created).toHaveLength(2);
+        expect(created[0].stop).toHaveBeenCalledTimes(1);
+        expect(created[1].id).toBe(created[0].id);
+        expect(created[1].stop).not.toHaveBeenCalled();
+        const [params] = (createDownloadTask as jest.Mock).mock.calls[1];
+        expect(params.isAllowedOverMetered).toBe(
+          (rule as Partial<typeof UNMETERED_ONLY>).isAllowedOverMetered
+        );
+      }
+    );
+
+    it("leaves running downloads alone when only other types change", async () => {
+      const created = mockTasksWithMetadata();
+      const queue = await initQueue(WIFI_ONLY);
+
+      await queue.addUrl(SPEC_FOO.url);
+      await queue.setActiveNetworkTypes(["wifi"]);
+
+      expect(created).toHaveLength(1);
+      expect(created[0].stop).not.toHaveBeenCalled();
+    });
+
+    it("leaves running downloads alone on iOS", async () => {
+      Platform.OS = "ios";
+      const created = mockTasksWithMetadata();
+      const queue = await initQueue([]);
+
+      await queue.addUrl(SPEC_FOO.url);
+      await queue.setActiveNetworkTypes(WIFI_ONLY);
+
+      expect(created).toHaveLength(1);
+      expect(created[0].stop).not.toHaveBeenCalled();
+    });
+
+    it("stops downloads with the old rule while paused, and starts them on resumeAll", async () => {
+      const revived = existingTask("DOWNLOADING", {});
+      const created = mockTasksWithMetadata();
+      const queue = new DownloadQueue();
+
+      (getExistingDownloadTasks as jest.Mock).mockReturnValue([revived]);
+      await kvfs.write("/mydomain/foo", { ...SPEC_FOO, createTime: 1 });
+      (fetch as jest.Mock).mockResolvedValue({ type: "wifi" });
+      await queue.init({
+        domain: "mydomain",
+        startActive: false,
+        netInfoAddEventListener: addEventListener,
+        netInfoFetchState: fetch,
+      });
+      expect(revived.stop).not.toHaveBeenCalled();
+
+      await queue.setActiveNetworkTypes(WIFI_ONLY);
+      expect(revived.stop).toHaveBeenCalledTimes(1);
+      expect(created).toHaveLength(0);
+
+      await queue.resumeAll();
+      expect(created).toHaveLength(1);
+      expect(created[0].metadata).toEqual(UNMETERED_ONLY.metadata);
+    });
+
+    it.each([
+      ["DOWNLOADING", {}, WIFI_ONLY],
+      ["PAUSED", {}, WIFI_ONLY],
+      ["DOWNLOADING", UNMETERED_ONLY.metadata, []],
+    ])(
+      "restarts a revived %s task that was started with %j",
+      async (state, metadata, types) => {
+        const revived = existingTask(state, metadata);
+        const created = mockTasksWithMetadata();
+
+        (getExistingDownloadTasks as jest.Mock).mockReturnValue([revived]);
+        await kvfs.write("/mydomain/foo", { ...SPEC_FOO, createTime: 1 });
+        await initQueue(types);
+
+        expect(revived.stop).toHaveBeenCalledTimes(1);
+        expect(revived.resume).not.toHaveBeenCalled();
+        expect(created).toHaveLength(1);
+      }
+    );
+
+    it("keeps a revived task that was started with the current rule", async () => {
+      const revived = existingTask("DOWNLOADING", UNMETERED_ONLY.metadata);
+
+      (getExistingDownloadTasks as jest.Mock).mockReturnValue([revived]);
+      await kvfs.write("/mydomain/foo", { ...SPEC_FOO, createTime: 1 });
+      await initQueue(WIFI_ONLY);
+
+      expect(revived.stop).not.toHaveBeenCalled();
+      expect(createDownloadTask).not.toHaveBeenCalled();
+    });
+  });
+
   describe("Network gate during init", () => {
     // Real NetInfo calls a new listener right away with the current state.
     function addListenerReportingWifi(handler: (state: NetInfoState) => void) {
