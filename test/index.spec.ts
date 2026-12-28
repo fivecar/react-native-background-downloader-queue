@@ -2938,6 +2938,25 @@ describe("DownloadQueue", () => {
       }
     );
 
+    it("restarts the retry of a failed download at once", async () => {
+      const created = mockTasksWithMetadata();
+      const queue = await initQueue([]);
+
+      await queue.addUrl(SPEC_FOO.url);
+      await handlerOf<ErrorHandler>(created[0].error)({
+        error: "timeout",
+        errorCode: -1,
+      });
+      await advanceThroughNextTimersAndPromises();
+      expect(created).toHaveLength(2);
+
+      await queue.setActiveNetworkTypes(WIFI_ONLY);
+
+      expect(created).toHaveLength(3);
+      expect(created[1].stop).toHaveBeenCalledTimes(1);
+      expect(created[2].metadata).toEqual(UNMETERED_ONLY.metadata);
+    });
+
     it("leaves running downloads alone when only other types change", async () => {
       const created = mockTasksWithMetadata();
       const queue = await initQueue(WIFI_ONLY);

@@ -232,7 +232,9 @@ export interface DownloadQueueOptions {
    * Android runs downloads even while your app doesn't, so if the list leaves
    * out "cellular", they're also restricted to unmetered networks there. That
    * includes Wi-Fi: on one that Android considers metered (e.g. a phone's
-   * hotspot), downloads wait for another network.
+   * hotspot), downloads wait for another network. Downloads from an earlier
+   * session that ran under the other rule are stopped and start over, so pass
+   * your user's current setting here rather than changing it after init().
    */
   activeNetworkTypes?: string[];
   /**
@@ -240,7 +242,7 @@ export interface DownloadQueueOptions {
    * started. If false, the queue won't start any downloads until you call
    * resumeAll(). Downloads the OS was already running in the background when
    * your app launched keep running (unless `activeNetworkTypes` forbids the
-   * current connection).
+   * current connection, or on Android has changed about "cellular").
    */
   startActive?: boolean;
   /**
@@ -317,7 +319,8 @@ export default class DownloadQueue {
    * active state where downloads will be started. If false, the queue won't
    * start any downloads until you call resumeAll(). Downloads the OS was
    * already running in the background when your app launched keep running
-   * (unless `activeNetworkTypes` forbids the current connection).
+   * (unless `activeNetworkTypes` forbids the current connection, or on Android
+   * has changed about "cellular").
    * @param options.netInfoAddEventListener (optional) Pass this (with
    * `netInfoFetchState`) to use `activeNetworkTypes`. Usually easiest to
    * literally pass `NetInfo.addEventListener`. Going offline doesn't stop
@@ -892,7 +895,9 @@ export default class DownloadQueue {
     if (oldTasks.length === 0) {
       return;
     }
-    this.tasks = this.tasks.filter(task => !oldTasks.includes(task));
+    // Not a filter on this.tasks: a task can be the retry of a failed download,
+    // and startPendingSpecs() leaves those to the retry timer.
+    oldTasks.forEach(task => this.removeTask(task.id));
     await Promise.all(oldTasks.map(task => task.stop()));
     if (this.active) {
       this.startPendingSpecs();
@@ -962,16 +967,16 @@ export default class DownloadQueue {
       return;
     }
 
-    this.activeNetworkTypes = types;
-    if (this.netInfoFetchState) {
-      const state = await this.netInfoFetchState();
-      await this.onNetInfoChanged(state);
-      await this.restartTasksWithOldNetworkRule();
-    } else {
+    if (!this.netInfoFetchState) {
       throw new Error(
         "Can't `setActiveNetworkType` without having init'd with `netInfoFetchState`"
       );
     }
+    this.activeNetworkTypes = types;
+
+    const state = await this.netInfoFetchState();
+    await this.onNetInfoChanged(state);
+    await this.restartTasksWithOldNetworkRule();
   }
 
   private addTask(url: string, task: DownloadTask) {
