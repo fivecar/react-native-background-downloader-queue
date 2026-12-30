@@ -759,6 +759,7 @@ describe("DownloadQueue", () => {
       const created = mockTaskPerDownload();
 
       task.state = "FAILED";
+      task.errorCode = 503;
       (getExistingDownloadTasks as jest.Mock).mockReturnValue([task]);
 
       await kvfs.write("/mydomain/foo", {
@@ -847,7 +848,7 @@ describe("DownloadQueue", () => {
       expect(createDownloadTask).not.toHaveBeenCalled();
     });
 
-    it("restarts failed specs from previous launches", async () => {
+    it("restarts specs that failed while the app was closed at once, without an error", async () => {
       const queue = new DownloadQueue();
       const handlers: DownloadQueueHandlers = {
         onDone: jest.fn(),
@@ -864,20 +865,16 @@ describe("DownloadQueue", () => {
         createTime: Date.now() - 1000,
       });
 
-      expect(jest.getTimerCount()).toEqual(0);
       await queue.init({ domain: "mydomain", handlers });
-      expect(jest.getTimerCount()).toEqual(1); // error retry timer
 
-      await advanceThroughNextTimersAndPromises();
       expect(createDownloadTask).toHaveBeenCalledTimes(1);
       expect(task.start).toHaveBeenCalledTimes(1);
       expect(task.resume).not.toHaveBeenCalled();
       expect(handlers.onDone).not.toHaveBeenCalled();
-      expect(handlers.onError).toHaveBeenCalledTimes(1);
+      expect(handlers.onError).not.toHaveBeenCalled();
+      expect(jest.getTimerCount()).toEqual(0); // It doesn't wait for a retry
     });
 
-    // Synthetic: downloader 4.5.6 never revives a task as FAILED with an HTTP
-    // errorCode, but recordFailure() would classify one if a future version did.
     it("doesn't retry failed specs from previous launches whose url is gone", async () => {
       const queue = new DownloadQueue();
       const handlers: DownloadQueueHandlers = { onError: jest.fn() };
