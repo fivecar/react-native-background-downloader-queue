@@ -1278,9 +1278,13 @@ export default class DownloadQueue {
           break;
         case "FAILED":
         default:
-          // Defensive: downloader 4.5.6 neither revives tasks as FAILED nor
-          // copies errorCode onto revived tasks, so today this reports 0 (no
-          // status). It classifies a status if a future version passes one.
+          if (httpStatusFromErrorCode(task.errorCode) === undefined) {
+            // It failed while the app was closed, e.g. because iOS cancels
+            // downloads when the user swipes the app away. Start it again right
+            // away rather than wait for the retry timer.
+            revival = Revival.Restart;
+            break;
+          }
           this.recordFailure(
             spec.url,
             task.id,
