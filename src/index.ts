@@ -301,6 +301,10 @@ export default class DownloadQueue {
   private netInfoUnsubscriber?: () => void;
   private netInfoFetchState?: () => Promise<DownloadQueueNetInfoState>;
   private activeNetworkTypes: string[] = [];
+  // True between storing new activeNetworkTypes and applying them against a
+  // network state, so retrying with the same types after a fetch failure isn't
+  // skipped.
+  private activeNetworkTypesUnapplied = false;
   private wouldAutoPause = false; // Whether we'd pause if the user didn't
   private isPausedByUser = false; // Whether the client called pauseAll()
 
@@ -412,6 +416,7 @@ export default class DownloadQueue {
     // stay pending instead of starting -- so nothing downloads on a forbidden
     // network.
     this.wouldAutoPause = false;
+    this.activeNetworkTypesUnapplied = false;
 
     if (
       activeNetworkTypes.length > 0 &&
@@ -526,6 +531,7 @@ export default class DownloadQueue {
     this.erroredIds.clear();
     this.permanentlyFailedIds.clear();
     this.notFoundFailures.clear();
+    this.activeNetworkTypesUnapplied = false;
     this.stopErrorTimer();
     if (this.netInfoUnsubscriber) {
       this.netInfoUnsubscriber();
@@ -962,6 +968,7 @@ export default class DownloadQueue {
     this.verifyInitialized();
 
     if (
+      !this.activeNetworkTypesUnapplied &&
       this.activeNetworkTypes.length === types.length &&
       this.activeNetworkTypes.every(type => types.includes(type))
     ) {
@@ -974,6 +981,7 @@ export default class DownloadQueue {
       );
     }
     this.activeNetworkTypes = types;
+    this.activeNetworkTypesUnapplied = true;
     // First, since it has to happen even if fetching the network state fails
     await this.restartTasksWithOldNetworkRule();
 
@@ -1183,6 +1191,7 @@ export default class DownloadQueue {
   private async onNetInfoChanged(
     state: DownloadQueueNetInfoState
   ): Promise<void> {
+    this.activeNetworkTypesUnapplied = false;
     // Only the connection type gates downloads. Being offline isn't a reason
     // to stop: background URLSession (iOS) and DownloadManager (Android) wait
     // out lost connectivity themselves, whereas stopping discards the partial

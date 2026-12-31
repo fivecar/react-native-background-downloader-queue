@@ -2828,6 +2828,71 @@ describe("DownloadQueue", () => {
       expect(task.stop).toHaveBeenCalledTimes(1);
       expect(createDownloadTask).toHaveBeenCalledTimes(2);
     });
+
+    it("retries with the same types after netInfoFetchState rejects", async () => {
+      const queue = new DownloadQueue();
+      const onAutoPauseChange = jest.fn();
+      const cellular = createNetState(true);
+      cellular.type = "cellular" as NetInfoStateType.cellular;
+
+      (fetch as jest.Mock).mockResolvedValueOnce(cellular);
+      await queue.init({
+        domain: "mydomain",
+        handlers: { onAutoPauseChange },
+        activeNetworkTypes: ["wifi", "cellular"],
+        netInfoAddEventListener: addEventListener,
+        netInfoFetchState: fetch,
+      });
+
+      await queue.addUrl("http://foo.com/a.mp3");
+      expect(task.stop).not.toHaveBeenCalled();
+
+      (fetch as jest.Mock).mockRejectedValueOnce(new Error("netinfo failed"));
+      await expect(queue.setActiveNetworkTypes(["wifi"])).rejects.toThrow(
+        "netinfo failed"
+      );
+      expect(task.stop).not.toHaveBeenCalled();
+      expect(onAutoPauseChange).not.toHaveBeenCalled();
+
+      // Retrying with the same types should fetch again and close the gate.
+      (fetch as jest.Mock).mockResolvedValueOnce(cellular);
+      await queue.setActiveNetworkTypes(["wifi"]);
+      expect(task.stop).toHaveBeenCalledTimes(1);
+      expect(onAutoPauseChange).toHaveBeenCalledWith(true, "cellular");
+      expect(fetch).toHaveBeenCalledTimes(3);
+
+      // Once applied, a further identical call is a no-op again.
+      await queue.setActiveNetworkTypes(["wifi"]);
+      expect(fetch).toHaveBeenCalledTimes(3);
+    });
+
+    it("treats activeNetworkTypes as applied once a network event arrives after a failed fetch", async () => {
+      const queue = new DownloadQueue();
+      const cellular = createNetState(true);
+      cellular.type = "cellular" as NetInfoStateType.cellular;
+
+      (fetch as jest.Mock).mockResolvedValueOnce(cellular);
+      await queue.init({
+        domain: "mydomain",
+        activeNetworkTypes: ["wifi", "cellular"],
+        netInfoAddEventListener: addEventListener,
+        netInfoFetchState: fetch,
+      });
+
+      await queue.addUrl("http://foo.com/a.mp3");
+      (fetch as jest.Mock).mockRejectedValueOnce(new Error("netinfo failed"));
+      await expect(queue.setActiveNetworkTypes(["wifi"])).rejects.toThrow(
+        "netinfo failed"
+      );
+
+      // A network event applies the stored types.
+      netInfoHandler(cellular);
+      expect(task.stop).toHaveBeenCalledTimes(1);
+
+      // Calling again with the same types now returns early.
+      await queue.setActiveNetworkTypes(["wifi"]);
+      expect(fetch).toHaveBeenCalledTimes(2);
+    });
   });
 
   describe("Network rule for native tasks", () => {
